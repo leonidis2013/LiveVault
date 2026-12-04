@@ -1,7 +1,7 @@
-// LiveVault server: multitrack library for LiveWebMixer.
+// LiveVault server: multitrack library.
 // Stores every track once (by content hash) as 96 kHz / 24-bit WAV, keeps sessions with
 // major.minor.patch versions, per-user permissions, license restrictions, saved mixes,
-// a watch folder, and the LiveVault API (version 1) that LiveWebMixer uses with personal access tokens.
+// a watch folder, an import from the master folder, and a log of bus mixes for review.
 // No npm dependencies: Node built-ins plus the ffmpeg/unzip/openssl programs in the image.
 'use strict';
 const http = require('http');
@@ -21,8 +21,8 @@ const WATCH = path.resolve(process.env.WATCH_DIR || '/watch');
 const PUBLIC = path.join(__dirname, 'public');
 const MAX_UPLOAD = +(process.env.MAX_UPLOAD_MB || 8192) * 1024 * 1024;
 const RATE = 96000;
-const D = { sessions: path.join(DATA, 'sessions'), mixes: path.join(DATA, 'mixes'), blobs: path.join(DATA, 'blobs'), orig: path.join(DATA, 'originals'),
-  prev: path.join(DATA, 'previews'), raw: path.join(DATA, 'raw'), recs: path.join(DATA, 'recordings'), inc: path.join(DATA, 'incoming'), tmp: path.join(DATA, 'tmp') };
+const D = { sessions: path.join(DATA, 'sessions'), blobs: path.join(DATA, 'blobs'), orig: path.join(DATA, 'originals'),
+  prev: path.join(DATA, 'previews'), raw: path.join(DATA, 'raw'), bus: path.join(DATA, 'busmixes'), inc: path.join(DATA, 'incoming'), tmp: path.join(DATA, 'tmp') };
 // Mixed storage: when a dataset is mounted at /library, the audio (tracks and Main LR recordings) lives there, with
 // readable folders per session that you can browse over SMB. Everything else stays in the /data volume.
 const LIB = path.resolve(process.env.LIBRARY_DIR || '/library');
@@ -34,7 +34,7 @@ const libOn = (() => {
 })();
 if (libOn) {
   const store = path.join(LIB, '.livevault');
-  for (const [k, sub] of [['blobs', 'blobs'], ['recs', 'recordings']]) {
+  for (const [k, sub] of [['blobs', 'blobs'], ['bus', 'busmixes']]) {
     const from = D[k], to = path.join(store, sub);
     D[k] = to; fs.mkdirSync(to, { recursive: true });
     moveTreeSync(from, to);   // one-time move from the volume to the drive
@@ -61,7 +61,6 @@ const SOURCES = ['service', 'rehearsal', 'purchased', 'training', 'studio', 'oth
 const OLD_SOURCE = { sq5: 'service', daw: 'studio' };
 // Instrument groups, guessed from track names (first match wins, so "Bass Drum" is drums and "Lead Gtr" is guitars).
 const GROUPS = ['drums', 'perc', 'bass', 'guitars', 'keys', 'vocals', 'tracks', 'other'];
-const GROUP_COLORS = { drums: '#e5484d', perc: '#f76b15', bass: '#ffc53d', guitars: '#46a758', keys: '#12a594', vocals: '#4c8dff', tracks: '#8e4ec6', other: '#8b8d98' };
 const GROUP_RULES = [
   ['tracks', /\b(click|clk|guide|guides|cue|cues|count ?in|loops?|seq|sequence|tracks?|smpte|ltc|mtc|playback|stems?)\b/],
   ['drums', /\b(kick|kik|bd|bass ?drum|snare|snr|sn|toms?|tom ?\d|floor|rack|hats?|hh|hi ?hat|ride|crash|cymbals?|cym|oh|ohs|overheads?|room|drums?|kit|trash)\b/],
@@ -133,7 +132,7 @@ function withJson(file, dflt, fn) {
 
 // ---------- settings ----------
 const SETTINGS_F = path.join(DATA, 'settings.json');
-const SETTINGS_DEFAULT = { lwmUrl: '', vaultUrl: '', keepOriginals: true, watchSource: 'service' };
+const SETTINGS_DEFAULT = { keepOriginals: true, watchSource: 'service' };
 let settings = { ...SETTINGS_DEFAULT, ...(JSON.parse(fs.existsSync(SETTINGS_F) ? fs.readFileSync(SETTINGS_F, 'utf8') : '{}')) };
 settings.watchSource = OLD_SOURCE[settings.watchSource] || settings.watchSource;
 
@@ -151,7 +150,7 @@ const setPw = (u, pw) => { u.salt = id(16); u.hash = hashPw(pw, u.salt); };
 const pwProblem = pw => typeof pw !== 'string' || pw.length < 8 ? 'Passwords need at least 8 characters' : '';
 const normPerms = p => Object.fromEntries(PERMS.map(k => [k, !!(p && p[k])]));
 const can = (u, p) => !!u && (u.admin || !!(u.perms && u.perms[p]));
-const pubUser = u => ({ id: u.id, username: u.username, display: u.display, admin: !!u.admin, perms: normPerms(u.perms), disabled: !!u.disabled, created: u.created, tokens: (u.tokens || []).length });
+const pubUser = u => ({ id: u.id, username: u.username, display: u.display, admin: !!u.admin, perms: normPerms(u.perms), disabled: !!u.disabled, created: u.created });
 const userName = uid => uid === 'watch' ? 'Watch folder' : (users.find(u => u.id === uid) || {}).display || 'Removed user';
 // prune expired logins once an hour
 setInterval(() => {
@@ -159,14 +158,6 @@ setInterval(() => {
   for (const [k, l] of Object.entries(logins)) if (l.expires < now()) { delete logins[k]; a = true; }
   if (a) saveLogins();
 }, 3600e3).unref();
-// Personal access tokens (for LiveWebMixer): shown once, stored only as a hash. They act as their owner, with the owner's permissions.
-function tokenUser(req) {
-  const m = /^Bearer (lv_[a-f0-9]{48})$/.exec(req.headers.authorization || ''); if (!m) return null;
-  const h = sha(m[1]);
-  for (const u of users) { const t = (u.tokens || []).find(t => t.sha === h); if (t) { if (u.disabled) return null; if (now() - (t.used || 0) > 3600e3) { t.used = now(); saveUsers(); } return u; } }
-  return null;
-}
-const pubToken = t => ({ id: t.id, name: t.name, created: t.created, used: t.used || null });
 
 function cookies(req) { const o = {}; for (const p of (req.headers.cookie || '').split(';')) { const i = p.indexOf('='); if (i > 0) o[p.slice(0, i).trim()] = decodeURIComponent(p.slice(i + 1).trim()); } return o; }
 function currentUser(req) {
@@ -215,7 +206,7 @@ function summary(s) {
   const l = latest(s), ts = l ? l.tracks : (s.draft ? s.draft.tracks : []);
   return { id: s.id, name: s.name, artist: s.artist, source: s.source, tags: s.tags, difficulty: s.difficulty, bpm: s.bpm, key: s.key, recorded: s.recorded || '', version: l ? l.v : null,
     tracks: ts.filter(t => t.kind !== 'off').length, duration: trackDur(ts), restricted: !!s.license.restricted, draft: !!s.draft, created: s.created, updated: s.updated,
-    ready: l ? readyFor(l) : null, sections: (s.sections || []).length };
+  };
 }
 function newSession(b, uid) {
   return { id: id(4), name: str(b.name, 100) || 'New session', artist: str(b.artist, 100), source: SOURCES.includes(b.source) ? b.source : 'other', sourceNote: '', bpm: '', key: '',
@@ -232,11 +223,6 @@ function applyMeta(s, b) {
   if (typeof b.notes === 'string') s.notes = b.notes.slice(0, 20000);
   if (typeof b.listenFor === 'string') s.listenFor = b.listenFor.slice(0, 5000);
   if (Array.isArray(b.tags)) s.tags = [...new Set(b.tags.map(t => str(String(t), 40).toLowerCase()).filter(Boolean))].slice(0, 30);
-  if (Array.isArray(b.sections)) {   // songs within a long recording, in seconds
-    s.sections = b.sections.filter(x => x && isFinite(x.start) && isFinite(x.end) && +x.end - +x.start >= 1).slice(0, 300)
-      .map(x => ({ id: okId(x.id) ? x.id : id(4), name: str(x.name, 80) || 'Song', start: Math.max(0, Math.round(+x.start * 1000) / 1000), end: Math.round(+x.end * 1000) / 1000 }))
-      .sort((a, c) => a.start - c.start);
-  }
   if (b.license && typeof b.license === 'object') {
     const L = b.license, o = s.license;
     if (['none', 'purchased', 'other'].includes(L.kind)) o.kind = L.kind;
@@ -280,7 +266,6 @@ function saveVersion(s, uid, bump, message) {
   const v = bumpVersion(l && l.v, kind);
   s.versions.push({ v, created: now(), by: uid, message: str(message, 500) || (l ? '' : 'First version'), base: d.base, tracks: d.tracks.map(cleanTrack), changes: dd });
   s.draft = null;
-  queueMixer(s.versions[s.versions.length - 1].tracks.filter(t => t.kind !== 'off').map(t => t.hash));   // get it ready for LiveWebMixer
   return v;
 }
 
@@ -464,8 +449,7 @@ function sessionOut(u, s) {
   const ids = new Set([s.createdBy, ...s.versions.map(v => v.by), s.draft && s.draft.by].filter(Boolean));
   o.names = Object.fromEntries([...ids].map(x => [x, userName(x)]));
   o.mixCount = 0;
-  o.ready = Object.fromEntries(s.versions.map(v => [v.v, readyFor(v)]));
-  o.can = { upload: can(u, 'upload'), edit: can(u, 'edit'), delete: can(u, 'delete'), download: can(u, 'download'), mix: can(u, 'mix'), lwm: !!settings.lwmUrl };
+  o.can = { upload: can(u, 'upload'), edit: can(u, 'edit'), delete: can(u, 'delete'), download: can(u, 'download'), bus: can(u, 'mix') };
   if (!can(u, 'edit') && !u.admin) o.license = { kind: s.license.kind, holder: s.license.holder, terms: s.license.terms, restricted: s.license.restricted, allow: [] };
   return o;
 }
@@ -587,117 +571,46 @@ async function runImport(u, rootRel, mode, picks, type, save) {
   job.running = false; job.current = ''; job.finished = now();
 }
 
-// ---------- mixes ----------
-const mixDir = sid => path.join(D.mixes, sid);
-async function listMixes(sid) {
+// ---------- bus mixes: mixes people log against a session (L/R or any bus, as WAV, MP3…), kept for review ----------
+const busDir = sid => path.join(D.bus, sid);
+const busVisible = (u, x) => u.admin || can(u, 'seeMixes') || x.by === u.id;
+async function listBus(sid) {
   const out = [];
-  for (const f of await fsp.readdir(mixDir(sid)).catch(() => [])) { if (!f.endsWith('.json')) continue; const m = await readJson(path.join(mixDir(sid), f), null); if (m) { delete m.data; out.push(m); } }
-  return out.sort((a, b) => b.updated - a.updated);
-}
-const mixVisible = (u, m) => u.admin || can(u, 'seeMixes') || m.by === u.id || m.reference;
-async function saveMix(s, u, b, version) {
-  scheduleMirror(s.id);
-  if (!b.data || typeof b.data !== 'object') throw httpErr(400, 'No mix data');
-  const raw = JSON.stringify(b.data); if (raw.length > 4e6) throw httpErr(413, 'Mix is too large');
-  await fsp.mkdir(mixDir(s.id), { recursive: true });
-  if (okId(b.mixId)) {
-    const f = path.join(mixDir(s.id), b.mixId + '.json'), m = await readJson(f, null);
-    if (m && m.by === u.id) { m.data = b.data; m.updated = now(); if (str(b.name, 80)) m.name = str(b.name, 80); m.version = version || m.version; await writeJson(f, m); delete m.data; return m; }
-  }
-  const m = { id: id(4), sid: s.id, version: version || null, name: str(b.name, 80) || `${u.display}'s mix`, by: u.id, byName: u.display, created: now(), updated: now(), reference: false, lwm: !!b.lwm, data: b.data };
-  await writeJson(path.join(mixDir(s.id), m.id + '.json'), m); delete m.data; return m;
-}
-
-// ---------- recordings: the Main LR mix as recorded in LiveWebMixer, kept for review ----------
-const recDir = sid => path.join(D.recs, sid);
-async function listRecordings(sid) {
-  const out = [];
-  for (const f of await fsp.readdir(recDir(sid)).catch(() => [])) { if (!/^[a-f0-9]+\.json$/.test(f)) continue; const r = await readJson(path.join(recDir(sid), f), null); if (r) out.push(r); }
+  for (const f of await fsp.readdir(busDir(sid)).catch(() => [])) { if (!/^[a-f0-9]+\.json$/.test(f)) continue; const r = await readJson(path.join(busDir(sid), f), null); if (r) out.push(r); }
   return out.sort((a, b) => b.created - a.created);
 }
-async function addRecording(req, s, u, version, q) {
-  scheduleMirror(s.id);
-  const rid = id(4), dir = recDir(s.id), wav = path.join(dir, rid + '.wav');
+async function addBus(req, s, u, q) {
+  const fname = path.basename(String(q.get('file') || 'mix.wav')), ext = path.extname(fname).toLowerCase();
+  if (!AUDIO_EXT.has(ext)) throw httpErr(400, 'Not an audio file: ' + fname);
+  const bid = id(4), dir = busDir(s.id), file = path.join(dir, bid + ext);
   await fsp.mkdir(dir, { recursive: true });
   try {
-    await streamTo(req, wav + '.part'); await fsp.rename(wav + '.part', wav); await fsp.chmod(wav, 0o444).catch(() => {});
-    const pr = await probe(wav);
-    await renderPreview(wav, path.join(dir, rid + '.opus'), path.join(dir, rid + '.peaks.json'), pr.channels > 1 ? 2 : 1);
-    let mixName = '';
-    const mixId = okId(q.get('mixId')) ? q.get('mixId') : null;
-    if (mixId) { const mm = await readJson(path.join(mixDir(s.id), mixId + '.json'), null); mixName = mm ? mm.name : ''; }
-    const r = { id: rid, sid: s.id, version, mixId, mixName, name: str(q.get('name') || '', 80) || `${u.display}, ${new Date().toLocaleDateString('en-US')}`, by: u.id, byName: u.display,
-      created: now(), duration: pr.duration, start: Math.max(0, +q.get('start') || 0), section: str(q.get('section') || '', 80), size: (await fsp.stat(wav)).size, notes: '', notesBy: null, notesAt: null };
-    await writeJson(path.join(dir, rid + '.json'), r);
+    await streamTo(req, file + '.part'); await fsp.rename(file + '.part', file); await fsp.chmod(file, 0o444).catch(() => {});
+    const pr = await probe(file);
+    await renderPreview(file, path.join(dir, bid + '.opus'), path.join(dir, bid + '.peaks.json'), pr.channels > 1 ? 2 : 1);
+    const v = s.versions.find(x => x.v === q.get('version')) || latest(s);
+    const r = { id: bid, sid: s.id, version: v ? v.v : null, name: str(q.get('name') || '', 80) || fname.replace(/\.[^.]+$/, ''), file: fname, ext,
+      by: u.id, byName: u.display, created: now(), recorded: okDate(q.get('date')) ? q.get('date') : '', duration: pr.duration, channels: pr.channels,
+      format: `${codecName(pr.codec, fname)}${pr.rate ? ' ' + pr.rate / 1000 + ' kHz' : ''}`, size: (await fsp.stat(file)).size,
+      description: str(q.get('note') || '', 2000), notes: '', notesBy: null, notesByName: '', notesAt: null };
+    await writeJson(path.join(dir, bid + '.json'), r);
+    scheduleMirror(s.id);
     return r;
-  } catch (e) { for (const x of ['.wav', '.wav.part', '.opus', '.peaks.json']) fsp.rm(path.join(dir, rid + x), { force: true }).catch(() => {}); throw e; }
+  } catch (e) { for (const x of [ext, ext + '.part', '.opus', '.peaks.json']) fsp.rm(path.join(dir, bid + x), { force: true }).catch(() => {}); throw e; }
 }
 
-// ---------- mixer copies: what LiveWebMixer plays (48 kHz FLAC, and Opus for remote use) ----------
-const MIXQ = { flac: { ext: '.flac', mime: 'audio/flac' }, hi: { ext: '.hi.opus', mime: 'audio/ogg', kbps: [96, 160] }, lo: { ext: '.lo.opus', mime: 'audio/ogg', kbps: [48, 80] } };
-const mixerPath = (h, q) => shard(path.join(DATA, 'mixer'), h, MIXQ[q].ext);
-const mixerJobs = new Map(), mixerReady = new Set();
-// which tracks already have their mixer copies (looked up once at start, then kept up to date)
-(() => {
-  const root = path.join(DATA, 'mixer'), n = new Map();
-  for (const sub of (() => { try { return fs.readdirSync(root); } catch { return []; } })()) for (const f of (() => { try { return fs.readdirSync(path.join(root, sub)); } catch { return []; } })()) {
-    const m = /^([a-f0-9]{64}(?:~\d+~\d+)?)\.(flac|hi\.opus|lo\.opus)$/.exec(f); if (m) n.set(m[1], (n.get(m[1]) || 0) + 1);
-  }
-  for (const [h, c] of n) if (c === 3) mixerReady.add(h);
-})();
-// How much of a version LiveWebMixer can already play.
-function readyFor(v) { const ts = v.tracks.filter(t => t.kind !== 'off'); return { ready: ts.filter(t => mixerReady.has(t.hash)).length, total: ts.length }; }
-const okFileKey = k => typeof k === 'string' && /^[a-f0-9]{64}(~\d{1,9}~\d{1,9})?$/.test(k);
-const keyHash = k => k.slice(0, 64);
-function mixerCopies(h) {   // h: a track's hash, or "hash~startMs~endMs" for one song section of it
-  if (mixerJobs.has(h)) return mixerJobs.get(h);
-  const job = (async () => {
-    if ((await Promise.all(Object.keys(MIXQ).map(q => exists(mixerPath(h, q))))).every(Boolean)) return;
-    const [hh, a, b] = h.split('~'), cut = a != null ? ['-ss', String(+a / 1000), '-to', String(+b / 1000)] : [];
-    const meta = await blobMeta(hh), ch = meta && meta.channels > 1 ? 2 : 1, tmp = [], args = ['-y', '-v', 'error', ...cut, '-i', blobPath(hh)];
-    await fsp.mkdir(path.dirname(mixerPath(h, 'flac')), { recursive: true });
-    for (const [q, Q] of Object.entries(MIXQ)) {
-      const t = mixerPath(h, q) + '.' + id() + '.tmp'; tmp.push([t, mixerPath(h, q)]);
-      args.push('-map', '0:a:0', '-vn', '-ac', String(ch), '-ar', '48000');
-      if (Q.kbps) args.push('-c:a', 'libopus', '-b:a', Q.kbps[ch - 1] + 'k', '-vbr', 'on', '-application', 'audio', '-f', 'ogg'); else args.push('-c:a', 'flac', '-compression_level', '5', '-f', 'flac');
-      args.push(t);
-    }
-    try { await run('ffmpeg', args); for (const [a, b] of tmp) await fsp.rename(a, b); }
-    finally { for (const [a] of tmp) fsp.rm(a, { force: true }).catch(() => {}); }
-  })().then(() => { mixerReady.add(h); });
-  mixerJobs.set(h, job); job.finally(() => mixerJobs.delete(h)).catch(() => {});
-  return job;
-}
-async function mixerSizes(h, ch, dur) {
-  const o = {};
-  for (const [q, Q] of Object.entries(MIXQ)) { const st = await fsp.stat(mixerPath(h, q)).catch(() => null); o[q] = st ? st.size : Math.round(Q.kbps ? Q.kbps[ch > 1 ? 1 : 0] * 125 * dur : dur * 48000 * 2 * ch * 0.55); }
-  return o;
-}
-// Make the mixer copies in the background for every saved version (one at a time, so imports stay quick).
-const mixerQueue = []; let mixerBusy = false;
-function queueMixer(hashes, first) {
-  const todo = hashes.filter(h => h && !mixerReady.has(h));
-  for (const h of first ? [...todo].reverse() : todo) { const i = mixerQueue.indexOf(h); if (i >= 0) { if (!first) continue; mixerQueue.splice(i, 1); } first ? mixerQueue.unshift(h) : mixerQueue.push(h); }
-  if (!mixerBusy) mixerNext();
-}
-async function mixerNext() { mixerBusy = true; while (mixerQueue.length) { const h = mixerQueue.shift(); await mixerCopies(h).catch(e => console.error('mixer copy', e.message)); } mixerBusy = false; }
-setTimeout(() => queueMixer([...sessions.values()].flatMap(s => s.versions.flatMap(v => v.tracks.map(t => t.hash)))), 5000).unref();
-
-// Sessions as LiveWebMixer sees them (docs/LIVEVAULT-API.md in LiveWebMixer).
-const v1List = s => { const vs = [...s.versions].reverse(); return { id: s.id, name: s.name, band: s.artist || '', type: s.source, latest: vs[0].v, versions: vs.map(v => v.v), tags: s.tags, recorded: s.recorded || '', tracks: vs[0].tracks.filter(t => t.kind !== 'off').length, duration: trackDur(vs[0].tracks) }; };
-// A LiveWebMixer session id is the LiveVault session id, or "sessionId~sectionId" for one song in a long recording.
-function v1Session(u, vid) {
-  const [sid, sec] = String(vid || '').split('~'), s = getVisible(u, sid);
-  if (sec == null) return { s, sec: null };
-  const x = (s.sections || []).find(z => z.id === sec); if (!x) throw httpErr(404, 'No such song in this recording');
-  return { s, sec: x };
-}
-const secKey = (t, sec) => sec ? `${t.hash}~${Math.round(sec.start * 1000)}~${Math.round(Math.min(sec.end, t.duration || sec.end) * 1000)}` : t.hash;
-const lwmMixFile = async (s, u, ver) => (await listMixesFull(s.id)).find(m => m.lwm && m.by === u.id && m.version === ver) || null;
-async function listMixesFull(sid) {
-  const out = [];
-  for (const f of await fsp.readdir(mixDir(sid)).catch(() => [])) if (f.endsWith('.json')) { const m = await readJson(path.join(mixDir(sid), f), null); if (m) out.push(m); }
-  return out;
+// ---------- 2.0: LiveWebMixer is no longer connected; remove what was kept for it (once) ----------
+async function cleanupV2() {
+  if (settings.v2) return;
+  const gone = [path.join(DATA, 'mixer'), path.join(DATA, 'mixes'), path.join(DATA, 'recordings')];
+  if (libOn) gone.push(path.join(LIB, '.livevault', 'recordings'));
+  for (const d of gone) await fsp.rm(d, { recursive: true, force: true }).catch(e => console.error('cleanup', d, e.message));
+  let touched = false;
+  for (const u of users) if (u.tokens) { delete u.tokens; touched = true; }
+  if (touched) await saveUsers();
+  for (const s of sessions.values()) if (s.sections) await withSession(s.id, x => { delete x.sections; });
+  delete settings.lwmUrl; delete settings.vaultUrl; settings.v2 = true; await writeJson(SETTINGS_F, settings);
+  console.log('2.0: removed the LiveWebMixer copies, mixes, takes, song sections and access tokens');
 }
 
 // ---------- readable library folders on the drive ----------
@@ -730,9 +643,7 @@ async function syncMirror(sid) {
       want.set(uniq('v' + v.v, `${label} ${safeName(t.name)}`, '.wav'), { link: blobPath(t.hash) });
     }
   }
-  for (const r of await listRecordings(sid)) want.set(uniq('Recordings', `${localDate(r.created)} ${safeName(r.name)} (v${r.version})`, '.wav'), { link: path.join(recDir(sid), r.id + '.wav') });
-  for (const m of await listMixesFull(sid)) want.set(uniq('Mixes', `${safeName(m.name)} (v${m.version})`, '.json'),
-    { text: JSON.stringify({ name: m.name, by: m.byName, version: m.version, reference: m.reference, updated: new Date(m.updated).toISOString(), mix: m.data }, null, 2) });
+  for (const r of await listBus(sid)) want.set(uniq('Bus mixes', `${localDate(r.created)} ${safeName(r.name)}${r.version ? ` (v${r.version})` : ''}`, r.ext), { link: path.join(busDir(sid), r.id + r.ext) });
   if (!want.size) { if (old) { await fsp.rm(path.join(LIB, old), { recursive: true, force: true }); mirrorDirs.delete(sid); } return; }   // nothing saved yet
   // its folder name follows the session name and date
   let name = safeName(s.name) + (okDate(s.recorded) ? ` (${s.recorded})` : '');
@@ -743,7 +654,7 @@ async function syncMirror(sid) {
   // remove what should not be there, add or fix what should
   const have = new Set();
   for (const d of await fsp.readdir(root, { withFileTypes: true })) {
-    if (!d.isDirectory() || !(/^v\d+\.\d+\.\d+$/.test(d.name) || d.name === 'Recordings' || d.name === 'Mixes')) continue;
+    if (!d.isDirectory() || !(/^v\d+\.\d+\.\d+$/.test(d.name) || ['Bus mixes', 'Recordings', 'Mixes'].includes(d.name))) continue;
     for (const f of await fsp.readdir(path.join(root, d.name))) { const rel = `${d.name}/${f}`; if (want.has(rel)) have.add(rel); else await fsp.rm(path.join(root, rel), { recursive: true, force: true }); }
     if (!(await fsp.readdir(path.join(root, d.name))).length) await fsp.rmdir(path.join(root, d.name)).catch(() => {});
   }
@@ -801,7 +712,6 @@ function referenced() {
 }
 async function cleanup() {
   const { h, o } = referenced(); let files = 0, bytes = 0;
-  await fsp.mkdir(path.join(DATA, 'mixer'), { recursive: true });
   const sweep = async (dir, keep, re) => {
     for (const sub of await fsp.readdir(dir).catch(() => [])) for (const f of await fsp.readdir(path.join(dir, sub)).catch(() => [])) {
       const m = re.exec(f); if (!m || keep.has(m[1]) || f.endsWith('.tmp')) continue;
@@ -809,7 +719,7 @@ async function cleanup() {
       await fsp.unlink(p).catch(() => {}); files++; bytes += st.size;
     }
   };
-  await sweep(D.blobs, h, /^([a-f0-9]{64})\./); await sweep(D.prev, h, /^([a-f0-9]{64})\./); await sweep(path.join(DATA, 'mixer'), h, /^([a-f0-9]{64})[.~]/); await sweep(D.orig, o, /^([a-f0-9]{64})\./);
+  await sweep(D.blobs, h, /^([a-f0-9]{64})\./); await sweep(D.prev, h, /^([a-f0-9]{64})\./); await sweep(D.orig, o, /^([a-f0-9]{64})\./);
   for (const f of await fsp.readdir(D.raw).catch(() => [])) { const r = await readJson(path.join(D.raw, f), null); if (r && !r.outs.some(x => h.has(x.hash))) await fsp.unlink(path.join(D.raw, f)).catch(() => {}); }
   for (const f of await fsp.readdir(D.tmp).catch(() => [])) await fsp.rm(path.join(D.tmp, f), { recursive: true, force: true }).catch(() => {});
   return { files, bytes };
@@ -823,54 +733,11 @@ async function handle(req, res) {
   const isApi = seg[0] === 'api', isMedia = seg[0] === 'media';
   if (!isApi && !isMedia) return m === 'GET' || m === 'HEAD' ? serveStatic(req, res, p) : send(res, 405, 'Method not allowed');
 
-  // ---- LiveVault API version 1, for LiveWebMixer (personal access token in the Authorization header) ----
-  if (isApi && seg[1] === 'v1') {
-    const u = tokenUser(req); if (!u) return send(res, 401, { error: 'Missing or wrong access token' });
-    if (seg[2] === 'info' && m === 'GET') return send(res, 200, { name: 'LiveVault', version: VERSION, api: 1, user: u.display });
-    if (seg[2] === 'sessions' && seg.length === 3 && m === 'GET') {
-      const qq = (q.get('q') || '').toLowerCase();
-      const out = [];
-      for (const s of [...sessions.values()].filter(s => visible(u, s) && s.versions.length).sort((a, b) => natural(a.name, b.name))) {
-        const base = v1List(s), hit = t => !qq || t.toLowerCase().includes(qq);
-        if (hit(s.name + ' ' + s.artist + ' ' + s.tags.join(' '))) out.push(base);
-        for (const x of s.sections || []) if (hit(x.name + ' ' + s.name + ' ' + s.artist)) out.push({ ...base, id: `${s.id}~${x.id}`, name: `${x.name} · ${s.name}`, duration: x.end - x.start, section: { of: s.id, start: x.start, end: x.end } });
-      }
-      return send(res, 200, { sessions: out });
-    }
-    if (seg[2] === 'sessions' && seg[4] === 'versions') {
-      const { s, sec } = v1Session(u, seg[3]), v = s.versions.find(x => x.v === seg[5]);
-      if (!v) return send(res, 404, { error: 'No such version' });
-      if (seg.length === 6 && m === 'GET') {
-        queueMixer(v.tracks.filter(t => t.kind !== 'off').map(t => secKey(t, sec)), !!sec);
-        const tracks = [];
-        for (const t of v.tracks) if (t.kind !== 'off') { const dur = sec ? Math.max(0, Math.min(sec.end, t.duration) - sec.start) : t.duration; tracks.push({ id: t.id, name: t.name, file: secKey(t, sec), role: t.kind, group: t.group || groupOf(t.name), color: GROUP_COLORS[t.group || groupOf(t.name)], channels: t.channels > 1 ? 2 : 1, duration: dur, sizes: await mixerSizes(secKey(t, sec), t.channels, dur) }); }
-        return send(res, 200, { id: sec ? `${s.id}~${sec.id}` : s.id, name: sec ? `${sec.name} · ${s.name}` : s.name, section: sec ? { of: s.id, name: sec.name, start: sec.start, end: sec.end } : null, band: s.artist || '', type: s.source, recorded: s.recorded || '', key: s.key || '', bpm: s.bpm || '', version: v.v, versions: [...s.versions].reverse().map(x => x.v), tags: s.tags, notes: [s.listenFor && 'Listen for: ' + s.listenFor, s.notes].filter(Boolean).join('\n\n'), tracks });
-      }
-      if (seg[6] === 'mixes' && seg[7] === 'livewebmixer' && seg.length === 8) {
-        const mm = await lwmMixFile(s, u, v.v);
-        if (m === 'GET') return mm ? send(res, 200, mm.data) : send(res, 404, { error: 'No mix saved yet' });
-        if (m === 'PUT') { if (!can(u, 'mix')) return send(res, 403, { error: 'This access token may not save mixes' }); await saveMix(s, u, { mixId: mm && mm.id, data: await readBody(req), lwm: true }, v.v); return send(res, 200, { ok: true }); }
-      }
-      if (seg[6] === 'recordings' && seg.length === 7 && m === 'PUT') {
-        if (!can(u, 'mix')) return send(res, 403, { error: 'This access token may not save recordings' });
-        const mm = await lwmMixFile(s, u, v.v); if (mm) q.set('mixId', mm.id); else q.delete('mixId');
-        if (sec) { q.set('start', String(sec.start + Math.max(0, +q.get('start') || 0))); q.set('section', sec.name); }   // takes keep their place in the whole recording
-        return send(res, 200, await addRecording(req, s, u, v.v, q));
-      }
-    }
-    if (seg[2] === 'files' && okFileKey(seg[3]) && MIXQ[seg[4]] && (m === 'GET' || m === 'HEAD')) {
-      if (![...sessions.values()].some(s => visible(u, s) && s.versions.some(v => v.tracks.some(t => t.hash === keyHash(seg[3]))))) return send(res, 404, { error: 'No such file' });
-      await mixerCopies(seg[3]);
-      return serveFile(req, res, mixerPath(seg[3], seg[4]), MIXQ[seg[4]].mime, { 'Cache-Control': 'public, max-age=31536000, immutable' });
-    }
-    return send(res, 404, { error: 'Not found' });
-  }
-
   // CSRF guard: every state-changing call from the page carries this header (other sites cannot add it without a CORS pre-flight)
   if (m !== 'GET' && m !== 'HEAD' && req.headers['x-livevault'] !== '1') return send(res, 403, { error: 'Missing request header' });
   const u = currentUser(req);
 
-  if (isApi && seg[1] === 'state' && m === 'GET') return send(res, 200, { version: VERSION, needsSetup: !users.length, user: u ? pubUser(u) : null, watch: watchOn(), import: importOn(), lwm: u && can(u, 'mix') ? settings.lwmUrl : '', busy: running + queue.length });
+  if (isApi && seg[1] === 'state' && m === 'GET') return send(res, 200, { version: VERSION, needsSetup: !users.length, user: u ? pubUser(u) : null, watch: watchOn(), import: importOn(), busy: running + queue.length });
   if (isApi && seg[1] === 'setup' && m === 'POST') {
     if (users.length) return send(res, 400, { error: 'LiveVault is already set up' });
     const b = await readBody(req), un = str(b.username, 40).toLowerCase();
@@ -895,11 +762,11 @@ async function handle(req, res) {
   if (!u) return send(res, 401, { error: 'Sign in first' });
 
   // ---- previews and waveforms (?s=<session id> proves the track belongs to a session you can see) ----
-  if (isMedia && seg[1] === 'rec') {
-    const s = getVisible(u, seg[2]), r = okId(seg[3]) && await readJson(path.join(recDir(s.id), seg[3] + '.json'), null);
-    if (!r || !mixVisible(u, r)) return send(res, 404, 'Not found');
-    if (seg[4] === 'peaks') return serveFile(req, res, path.join(recDir(s.id), r.id + '.peaks.json'), 'application/json');
-    return serveFile(req, res, path.join(recDir(s.id), r.id + '.opus'), 'audio/ogg');
+  if (isMedia && seg[1] === 'bus') {
+    const s = getVisible(u, seg[2]), r = okId(seg[3]) && await readJson(path.join(busDir(s.id), seg[3] + '.json'), null);
+    if (!r || !busVisible(u, r)) return send(res, 404, 'Not found');
+    if (seg[4] === 'peaks') return serveFile(req, res, path.join(busDir(s.id), r.id + '.peaks.json'), 'application/json');
+    return serveFile(req, res, path.join(busDir(s.id), r.id + '.opus'), 'audio/ogg');
   }
   if (isMedia) {
     const s = getVisible(u, q.get('s')), h = seg[2];
@@ -915,16 +782,6 @@ async function handle(req, res) {
     if (typeof b.display === 'string' && b.display.trim()) u.display = str(b.display, 60);
     if (b.password !== undefined) { if (!checkPw(u, b.oldPassword || '')) return send(res, 400, { error: 'Your current password is not right' }); const pp = pwProblem(b.password); if (pp) return send(res, 400, { error: pp }); setPw(u, b.password); }
     await saveUsers(); return send(res, 200, { user: pubUser(u) });
-  }
-  if (seg[1] === 'me' && seg[2] === 'tokens') {
-    u.tokens = u.tokens || [];
-    if (seg.length === 3 && m === 'GET') return send(res, 200, { tokens: u.tokens.map(pubToken) });
-    if (seg.length === 3 && m === 'POST') {
-      const b = await readBody(req), value = 'lv_' + id(24), t = { id: id(4), name: str(b.name, 60) || 'LiveWebMixer', sha: sha(value), created: now(), used: null };
-      if (u.tokens.length >= 20) return send(res, 400, { error: 'You already have 20 access tokens; remove one first' });
-      u.tokens.push(t); await saveUsers(); return send(res, 200, { token: value, ...pubToken(t) });
-    }
-    if (okId(seg[3]) && m === 'DELETE') { u.tokens = u.tokens.filter(t => t.id !== seg[3]); await saveUsers(); return send(res, 200, { tokens: u.tokens.map(pubToken) }); }
   }
   if (seg[1] === 'people' && m === 'GET') return send(res, 200, { people: users.filter(x => !x.disabled).map(x => ({ id: x.id, display: x.display })) });
 
@@ -991,8 +848,8 @@ async function handle(req, res) {
     if (!u.admin) return send(res, 403, { error: 'Only admins can change settings' });
     if (m === 'GET') return send(res, 200, { settings, watch: watchOn(), watchDir: WATCH, import: importOn(), sources: SOURCES });
     if (m === 'PUT') {
-      const b = await readBody(req), url = v => { v = str(v, 300).replace(/\/+$/, ''); if (v && !/^https?:\/\/[^\s]+$/i.test(v)) throw httpErr(400, 'Addresses start with http:// or https://'); return v; };
-      settings = { lwmUrl: url(b.lwmUrl), vaultUrl: url(b.vaultUrl), keepOriginals: b.keepOriginals !== false, watchSource: SOURCES.includes(b.watchSource) ? b.watchSource : 'service' };
+      const b = await readBody(req);
+      settings = { v2: true, keepOriginals: b.keepOriginals !== false, watchSource: SOURCES.includes(b.watchSource) ? b.watchSource : 'service' };
       await writeJson(SETTINGS_F, settings); return send(res, 200, { settings });
     }
   }
@@ -1000,7 +857,7 @@ async function handle(req, res) {
     if (!u.admin) return send(res, 403, { error: 'Only admins can see storage' });
     if (m === 'GET') {
       const fsInfo = await fsp.statfs(DATA).catch(() => null);
-      return send(res, 200, { audio: await dirSize(D.blobs), originals: await dirSize(D.orig), previews: await dirSize(D.prev) + await dirSize(path.join(DATA, 'mixer')), mixes: await dirSize(D.mixes), recordings: await dirSize(D.recs),
+      return send(res, 200, { audio: await dirSize(D.blobs), originals: await dirSize(D.orig), previews: await dirSize(D.prev), busmixes: await dirSize(D.bus),
         free: fsInfo ? fsInfo.bavail * fsInfo.bsize : null, sessions: sessions.size, busy: running + queue.length,
         library: libOn ? { path: LIB, free: await fsp.statfs(LIB).then(x => x.bavail * x.bsize).catch(() => null) } : null, libraryError: libErr });
     }
@@ -1019,12 +876,12 @@ async function handle(req, res) {
     }
     const s = getVisible(u, seg[2]), sid = s.id, need = pm => { if (!can(u, pm)) throw httpErr(403, 'You do not have permission to do that'); };
     if (seg.length === 3) {
-      if (m === 'GET') { const o = sessionOut(u, s); o.mixCount = (await listMixes(sid)).filter(x => mixVisible(u, x)).length; o.recCount = (await listRecordings(sid)).filter(x => mixVisible(u, x)).length; return send(res, 200, o); }
+      if (m === 'GET') return send(res, 200, sessionOut(u, s));
       if (m === 'PATCH') { need('edit'); const b = await readBody(req); return send(res, 200, sessionOut(u, await withSession(sid, x => applyMeta(x, b)))); }
       if (m === 'DELETE') {
         need('delete');
         await withSession(sid, () => false); sessions.delete(sid); scheduleMirror(sid);
-        await fsp.rm(path.join(D.sessions, sid + '.json'), { force: true }); await fsp.rm(mixDir(sid), { recursive: true, force: true }); await fsp.rm(recDir(sid), { recursive: true, force: true });
+        await fsp.rm(path.join(D.sessions, sid + '.json'), { force: true }); await fsp.rm(busDir(sid), { recursive: true, force: true });
         return send(res, 200, { ok: true });
       }
     }
@@ -1068,7 +925,6 @@ async function handle(req, res) {
     if (seg[3] === 'versions' && seg.length === 4 && m === 'POST') {
       need('upload'); const b = await readBody(req); let v;
       const out = await withSession(sid, x => { v = saveVersion(x, u.id, b.bump, b.message); });
-      queueMixer(out.versions[out.versions.length - 1].tracks.map(t => t.hash));
       return send(res, 200, { version: v, session: sessionOut(u, out) });
     }
     if (seg[3] === 'restore' && m === 'POST') {
@@ -1084,6 +940,31 @@ async function handle(req, res) {
       if (!b) return send(res, 404, { error: 'Version not found' });
       return send(res, 200, diff(a && a.tracks, b.tracks));
     }
+    if (seg[3] === 'zip' && m === 'GET') {
+      // several tracks in one download: ?v=<version> (default: what the session page shows), &t=<track ids>, &orig=1 for the files as uploaded
+      need('download');
+      const v = q.get('v') && q.get('v') !== 'current' ? s.versions.find(x => x.v === q.get('v')) : null;
+      const all = v ? v.tracks : s.draft ? s.draft.tracks.filter(t => t.status === 'ready') : (latest(s) || { tracks: [] }).tracks;
+      const ids = (q.get('t') || '').split(',').filter(okId), pick = ids.length ? all.filter(t => ids.includes(t.id)) : all;
+      if (!pick.length) return send(res, 400, { error: 'No tracks picked' });
+      const dir = await fsp.mkdtemp(path.join(D.tmp, 'zip-')), names = new Set(), order = [];
+      try {
+        let no = 0;
+        for (const t of all) {
+          const label = t.kind === 'reference' ? 'REF' : t.kind === 'off' ? 'Unused' : String(++no).padStart(2, '0');
+          if (!pick.includes(t)) continue;
+          const orig = q.get('orig') === '1' && t.origHash, src = orig ? origPath(t.origHash, t.origExt) : blobPath(t.hash);
+          let n = `${label} ${safeName(t.name)}${orig ? t.origExt : '.wav'}`, k = 2; while (names.has(n.toLowerCase())) n = n.replace(/(\.[^.]+)$/, ` (${k++})$1`); names.add(n.toLowerCase()); order.push(n);
+          await fsp.symlink(src, path.join(dir, n));
+        }
+        res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Disposition': dispo(`${s.name}${v ? ' v' + v.v : latest(s) ? ' v' + latest(s).v : ''}.zip`), 'Cache-Control': 'no-store' });
+        // stored, not compressed (WAV hardly shrinks), and streamed as it is made
+        const z = spawn('zip', ['-0', '-q', '-', ...order], { cwd: dir, stdio: ['ignore', 'pipe', 'ignore'] });
+        z.stdout.pipe(res);
+        await new Promise(r => { z.on('close', r); z.on('error', r); req.on('close', () => z.kill()); });
+      } finally { fsp.rm(dir, { recursive: true, force: true }).catch(() => {}); }
+      return;
+    }
     if (seg[3] === 'files' && okHash(seg[4]) && (m === 'GET' || m === 'HEAD')) {
       need('download');
       const h = seg[4], all = [...s.versions.flatMap(v => v.tracks), ...(s.draft ? s.draft.tracks : [])];
@@ -1091,56 +972,27 @@ async function handle(req, res) {
       const t = all.find(t => t.hash === h); if (!t) return send(res, 404, 'Not found');
       return serveFile(req, res, blobPath(h), 'audio/wav', { 'Content-Disposition': dispo(`${s.name} - ${t.name}.wav`) });
     }
-    if (seg[3] === 'open' && m === 'POST') {
-      need('mix');
-      if (!settings.lwmUrl) return send(res, 400, { error: 'An admin needs to enter the LiveWebMixer address in LiveVault Settings first' });
-      const b = await readBody(req), v = s.versions.find(x => x.v === b.version) || latest(s);
-      if (!v) return send(res, 400, { error: 'Save a version of this session first' });
-      const sec = b.section ? (s.sections || []).find(x => x.id === b.section) : null;
-      if (b.section && !sec) return send(res, 404, { error: 'No such song in this recording' });
-      queueMixer(v.tracks.filter(t => t.kind !== 'off').map(t => secKey(t, sec)), true);
-      // The link carries a personal token (made fresh each time, replacing the last one made this way), so LiveWebMixer
-      // connects as the person who clicked without anyone copying addresses or tokens.
-      const value = 'lv_' + id(24);
-      u.tokens = (u.tokens || []).filter(t => !t.auto);
-      u.tokens.push({ id: id(4), name: 'LiveWebMixer (from Open in LiveWebMixer)', sha: sha(value), created: now(), used: null, auto: true });
-      await saveUsers();
-      const base = settings.vaultUrl || `${req.socket.encrypted ? 'https' : 'http'}://${req.headers.host}`;
-      const q2 = new URLSearchParams({ vault: sec ? `${sid}~${sec.id}` : sid, version: v.v, lv: base, token: value }); if (/^https:/i.test(base) && !settings.vaultUrl) q2.set('insecure', '1');
-      return send(res, 200, { url: `${settings.lwmUrl}/#${q2}`, version: v.v, ready: readyFor(v) });
-    }
-    if (seg[3] === 'recordings') {
-      if (seg.length === 4 && m === 'GET') return send(res, 200, { recordings: (await listRecordings(sid)).filter(x => mixVisible(u, x)) });
-      if (!okId(seg[4])) return send(res, 404, { error: 'Recording not found' });
-      const f = path.join(recDir(sid), seg[4] + '.json'), r = await readJson(f, null);
-      if (!r || !mixVisible(u, r)) return send(res, 404, { error: 'Recording not found' });
-      if (seg[5] === 'download' && (m === 'GET' || m === 'HEAD')) { if (r.by !== u.id) need('download'); return serveFile(req, res, path.join(recDir(sid), r.id + '.wav'), 'audio/wav', { 'Content-Disposition': dispo(`${s.name} - ${r.name}.wav`) }); }
+    if (seg[3] === 'busmixes') {
+      if (seg.length === 4 && m === 'GET') return send(res, 200, { busmixes: (await listBus(sid)).filter(x => busVisible(u, x)) });
+      if (seg.length === 4 && m === 'PUT') { need('mix'); return send(res, 200, await addBus(req, s, u, q)); }
+      if (!okId(seg[4])) return send(res, 404, { error: 'Bus mix not found' });
+      const f = path.join(busDir(sid), seg[4] + '.json'), r = await readJson(f, null);
+      if (!r || !busVisible(u, r)) return send(res, 404, { error: 'Bus mix not found' });
+      if (seg[5] === 'download' && (m === 'GET' || m === 'HEAD')) { if (r.by !== u.id) need('download'); return serveFile(req, res, path.join(busDir(sid), r.id + r.ext), 'application/octet-stream', { 'Content-Disposition': dispo(`${s.name} - ${r.name}${r.ext}`) }); }
       if (m === 'PATCH') {
-        const b = await readBody(req);
-        if (typeof b.name === 'string' && b.name.trim()) { if (r.by !== u.id && !u.admin) return send(res, 403, { error: 'Only the owner can rename a recording' }); r.name = str(b.name, 80); }
+        const b = await readBody(req), mine = r.by === u.id || u.admin;
+        if (typeof b.name === 'string' && b.name.trim()) { if (!mine) return send(res, 403, { error: 'Only the person who logged it can rename it' }); r.name = str(b.name, 80); }
+        if (typeof b.description === 'string') { if (!mine) return send(res, 403, { error: 'Only the person who logged it can change its note' }); r.description = b.description.slice(0, 2000); }
+        if (typeof b.version === 'string' && s.versions.some(v => v.v === b.version)) { if (!mine) return send(res, 403, { error: 'Only the person who logged it can change that' }); r.version = b.version; }
         if (typeof b.notes === 'string') { need('edit'); r.notes = b.notes.slice(0, 20000); r.notesBy = u.id; r.notesByName = u.display; r.notesAt = now(); }
         await writeJson(f, r); scheduleMirror(sid); return send(res, 200, r);
       }
       if (m === 'DELETE') {
-        if (r.by !== u.id && !can(u, 'delete')) return send(res, 403, { error: 'You can only delete your own recordings' });
-        for (const x of ['.json', '.wav', '.opus', '.peaks.json']) await fsp.rm(path.join(recDir(sid), r.id + x), { force: true });
+        if (r.by !== u.id && !can(u, 'delete')) return send(res, 403, { error: 'You can only delete bus mixes you logged' });
+        for (const x of ['.json', r.ext, '.opus', '.peaks.json']) await fsp.rm(path.join(busDir(sid), r.id + x), { force: true });
         scheduleMirror(sid);
         return send(res, 200, { ok: true });
       }
-    }
-    if (seg[3] === 'mixes') {
-      if (seg.length === 4 && m === 'GET') return send(res, 200, { mixes: (await listMixes(sid)).filter(x => mixVisible(u, x)) });
-      if (!okId(seg[4])) return send(res, 404, { error: 'Mix not found' });
-      const f = path.join(mixDir(sid), seg[4] + '.json'), mm = await readJson(f, null);
-      if (!mm || !mixVisible(u, mm)) return send(res, 404, { error: 'Mix not found' });
-      if (seg[5] === 'download' && m === 'GET') return send(res, 200, mm, { 'Content-Disposition': dispo(`${s.name} - ${mm.name}.json`) });
-      if (m === 'PATCH') {
-        const b = await readBody(req);
-        if (typeof b.name === 'string' && b.name.trim()) { if (mm.by !== u.id && !u.admin) return send(res, 403, { error: 'Only the owner can rename a mix' }); mm.name = str(b.name, 80); }
-        if (typeof b.reference === 'boolean') { need('edit'); mm.reference = b.reference; }
-        await writeJson(f, mm); delete mm.data; scheduleMirror(sid); return send(res, 200, mm);
-      }
-      if (m === 'DELETE') { if (mm.by !== u.id && !can(u, 'delete')) return send(res, 403, { error: 'You can only delete your own mixes' }); await fsp.rm(f, { force: true }); scheduleMirror(sid); return send(res, 200, { ok: true }); }
     }
   }
   send(res, 404, { error: 'Not found' });
@@ -1148,7 +1000,7 @@ async function handle(req, res) {
 const listener = (req, res) => handle(req, res).catch(e => { if (!res.headersSent) send(res, e.code >= 400 && e.code < 600 ? e.code : 500, { error: e.message }); else res.destroy(); });
 
 // ---------- start ----------
-if (libOn) setTimeout(() => syncAllMirrors().then(() => console.log(`library folders up to date in ${LIB}`)), 2000).unref();
+cleanupV2().catch(e => console.error('2.0 cleanup', e.message)).then(() => { if (libOn) setTimeout(() => syncAllMirrors().then(() => console.log(`library folders up to date in ${LIB}`)), 1000).unref(); });
 http.createServer(listener).listen(PORT, () => console.log(`LiveVault ${VERSION}: http on ${PORT}` + (watchOn() ? `, watching ${WATCH}` : '') + (libOn ? `, audio in ${LIB}` : '')));
 if (HTTPS_PORT) {
   try {

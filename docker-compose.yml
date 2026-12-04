@@ -12,7 +12,7 @@ services:
     restart: unless-stopped
     ports:
       - "9543:8443"
-      # plain http: LiveWebMixer reaches LiveVault through this port (and a reverse proxy can use it)
+      # plain http (for a reverse proxy)
       - "9580:8080"
     volumes:
       - livevault-data:/data

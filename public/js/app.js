@@ -27,10 +27,9 @@ const fmtWhen = t => t ? new Date(t).toLocaleString(undefined, { month: 'short',
 const DIFF = { '': 'Not set', beginner: 'Beginner', intermediate: 'Intermediate', advanced: 'Advanced' };
 const KIND = { channel: 'Mixer channel', reference: 'Reference mix', off: 'Not used' };
 const PERM = { upload: ['Add and edit', 'Create sessions, upload tracks, save versions'], edit: ['Edit info', 'Session info, training notes, license, reference mixes, review notes'],
-  delete: ['Delete', 'Delete sessions and other people\'s mixes and recordings'], download: ['Download', 'Download the audio files'], mix: ['Mix', 'Open sessions in LiveWebMixer, save mixes and recordings'],
-  seeMixes: ['See all mixes', 'See everyone\'s mixes and recordings, not only their own'], licensed: ['Licensed sessions', 'See sessions marked as license-restricted'] };
+  delete: ['Delete', 'Delete sessions and other people\'s bus mixes'], download: ['Download', 'Download the audio files'], mix: ['Log bus mixes', 'Upload bus mixes to sessions for review'],
+  seeMixes: ['See all bus mixes', 'See everyone\'s bus mixes, not only their own'], licensed: ['Licensed sessions', 'See sessions marked as license-restricted'] };
 
-let newTok = '';
 const S = { st: null, user: null, sessions: [], s: null, view: null, mixes: [], recs: [], people: [], q: '', msg: '', up: '', edit: false, licOpen: false };
 
 // =====================================================================================
@@ -46,8 +45,7 @@ async function render() {
   if (!S.user) { player.stop(); recPlayer.stop(); $('#nav').classList.add('hide'); $('#meBtn').classList.add('hide'); return fill(main, loginPage()); }
   renderNav();
   const r = route();
-  if (r.page !== 's') { player.stop(); recPlayer.stop(); listenEl.pause(); main.dataset.sid = ''; }
-  if (r.page !== 'me') newTok = '';
+  if (r.page !== 's') { player.stop(); recPlayer.stop(); main.dataset.sid = ''; }
   try {
     if (r.page === 's' && r.a) return await sessionPage(main, r.a, r.b ? decodeURIComponent(r.b) : null);
     if (r.page === 'users') return await usersPage(main);
@@ -60,8 +58,7 @@ function renderNav() {
   const r = route(), nav = $('#nav'); nav.classList.remove('hide');
   fill(nav, h('button', { class: r.page === 'library' || r.page === 's' ? 'on' : '', onclick: () => go('#/') }, 'Library'),
     S.user.admin && h('button', { class: r.page === 'users' ? 'on' : '', onclick: () => go('#/users') }, 'Users'),
-    S.user.admin && h('button', { class: r.page === 'settings' ? 'on' : '', onclick: () => go('#/settings') }, 'Settings'),
-    S.st && S.st.lwm && h('a', { href: S.st.lwm, target: '_blank', rel: 'noopener' }, h('button', { title: 'Open LiveWebMixer in a new tab' }, 'LiveWebMixer ↗')));
+    S.user.admin && h('button', { class: r.page === 'settings' ? 'on' : '', onclick: () => go('#/settings') }, 'Settings'));
   const me = $('#meBtn'); me.classList.remove('hide'); me.textContent = S.user.display; me.onclick = () => go('#/me');
 }
 function status(busy) {
@@ -100,21 +97,6 @@ const GROUP = { drums: 'Drums', perc: 'Percussion', bass: 'Bass', guitars: 'Guit
 const GCOLOR = { drums: '#e5484d', perc: '#f76b15', bass: '#ffc53d', guitars: '#46a758', keys: '#12a594', vocals: '#4c8dff', tracks: '#8e4ec6', other: '#8b8d98' };
 const F = { band: '', type: '', tag: '', diff: '' };   // library filters
 const canAdd = () => S.user.admin || S.user.perms.upload;
-const canMix = () => S.st && S.st.lwm && (S.user.admin || S.user.perms.mix);
-
-// Open a session version in LiveWebMixer (a new tab, connected as you, straight into the mixer).
-async function openInMixer(sid, version, section) {
-  const w = window.open('', '_blank');
-  try { const j = await api('POST', `/api/sessions/${sid}/open`, { version, section }); if (w) w.location = j.url; else location.href = j.url; }
-  catch (e) { if (w) w.close(); S.msg = e.message; render(); }
-}
-function mixButton(sid, version, ready, big) {
-  if (!canMix() || !version) return null;
-  const prep = ready && ready.ready < ready.total;
-  return h('button', { class: (big ? '' : 'sm ') + 'on', title: prep ? `Getting ${ready.total - ready.ready} of ${ready.total} tracks ready for the mixer; it opens anyway and they load as they finish` : 'Open in LiveWebMixer',
-    onclick: e => { e.stopPropagation(); openInMixer(sid, version); } }, big ? (prep ? `Open in LiveWebMixer · preparing ${ready.ready}/${ready.total}` : 'Open in LiveWebMixer') : (prep ? `Mix · ${ready.ready}/${ready.total}` : 'Mix ▸'));
-}
-
 async function libraryPage(main) {
   const [j, st] = await Promise.all([api('GET', '/api/sessions'), api('GET', '/api/state')]);
   S.sessions = j.sessions; S.st = { ...S.st, ...st }; status(st.busy);
@@ -150,15 +132,14 @@ async function libraryPage(main) {
           canAdd() && h('button', { class: 'sm on', onclick: importChooser }, '+ Import'), canAdd() && h('button', { class: 'sm', onclick: newSessionDialog }, 'New empty session')),
         !all.length ? h('div', { class: 'note' }, canAdd() ? 'No sessions yet. Press Import, or drag a folder of multitracks anywhere onto this page.' : 'No sessions yet.') :
         !list.length ? h('div', { class: 'note' }, 'Nothing matches those filters.') :
-        h('div', { style: 'overflow-x:auto' }, h('table', { class: 'tr lib' }, h('thead', {}, h('tr', {}, ['Session', 'Type', 'Date', 'Version', 'Tracks', 'Length', '', ''].map(x => h('th', {}, x)))),
+        h('div', { style: 'overflow-x:auto' }, h('table', { class: 'tr lib' }, h('thead', {}, h('tr', {}, ['Session', 'Type', 'Date', 'Version', 'Tracks', 'Length', ''].map(x => h('th', {}, x)))),
           h('tbody', {}, list.map(s => h('tr', { class: 'click', onclick: () => go('#/s/' + s.id) },
             h('td', {}, h('b', {}, s.name), h('div', { class: 'note' }, [s.artist, ...s.tags.slice(0, 3)].filter(Boolean).join(' · '))),
             h('td', {}, h('span', { class: 'chip' }, TYPE[s.source] || s.source)),
             h('td', { class: 'num' }, s.recorded ? fmtDay(s.recorded) : '–'),
             h('td', { class: 'num' }, s.version ? 'v' + s.version : '–', s.draft && h('span', { class: 'chip warn', style: 'margin-left:6px', title: 'Has unsaved changes' }, 'Draft')),
-            h('td', { class: 'num' }, String(s.tracks)), h('td', { class: 'num' }, fmtTime(s.duration), s.sections ? h('div', { class: 'note' }, `${s.sections} song${s.sections === 1 ? '' : 's'}`) : null),
-            h('td', {}, h('div', { class: 'chips' }, s.difficulty && h('span', { class: 'chip teal' }, DIFF[s.difficulty]), s.restricted && h('span', { class: 'chip warn', title: 'License-restricted' }, 'Licensed'))),
-            h('td', { style: 'text-align:right' }, mixButton(s.id, s.version, s.ready))))))))));
+            h('td', { class: 'num' }, String(s.tracks)), h('td', { class: 'num' }, fmtTime(s.duration)),
+            h('td', {}, h('div', { class: 'chips' }, s.difficulty && h('span', { class: 'chip teal' }, DIFF[s.difficulty]), s.restricted && h('span', { class: 'chip warn', title: 'License-restricted' }, 'Licensed')))))))))));
   // drop folders anywhere on the library to import them
   if (canAdd()) {
     page.ondragover = e => { if ([...e.dataTransfer.types].includes('Files')) { e.preventDefault(); page.classList.add('dropping'); } };
@@ -321,7 +302,7 @@ async function importProgress() {
 // =====================================================================================
 async function loadSession(sid) {
   S.s = await api('GET', '/api/sessions/' + sid);
-  [S.mixes, S.recs] = await Promise.all([api('GET', `/api/sessions/${sid}/mixes`).then(j => j.mixes), api('GET', `/api/sessions/${sid}/recordings`).then(j => j.recordings)]);
+  S.bus = (await api('GET', `/api/sessions/${sid}/busmixes`)).busmixes; if (S.pickSid !== sid) { S.pick = new Set(); S.pickSid = sid; }
   if (S.s.can.edit && !S.people.length) S.people = (await api('GET', '/api/people')).people;
 }
 let pollT = 0;
@@ -347,10 +328,9 @@ async function sessionPage(main, sid, view) {
         h('div', { class: 'row', style: 'margin-bottom:10px;align-items:flex-start' },
           h('div', { class: 'grow' }, h('p', { class: 'title' }, s.name), h('div', { class: 'sub' }, sub),
             (s.difficulty || s.tags.length) ? h('div', { class: 'chips', style: 'margin-top:6px' }, s.difficulty && h('span', { class: 'chip teal' }, DIFF[s.difficulty]), s.tags.map(t => h('span', { class: 'chip' }, t))) : null),
-          latest && mixButton(sid, (old || latest).v, s.ready[(old || latest).v], true),
           menuButton([s.can.delete && ['Delete session…', () => confirm(`Delete "${s.name}" with all its versions, mixes and recordings?`) && act(async () => { await api('DELETE', '/api/sessions/' + sid); S.s = null; go('#/'); }, false)]])),
         tracksSection(s, tracks, editable, old, latest)),
-      !old && sectionsCard(s, latest), versionsCard(s, old ? old.v : latest && latest.v), mixesCard(s), recordingsCard(s))));
+      busCard(s), versionsCard(s, old ? old.v : latest && latest.v))));
   player.draw();
 }
 // a small "⋯" menu: items are [label, onclick] (falsy items are skipped)
@@ -440,7 +420,23 @@ function tracksSection(s, tracks, editable, old, latest) {
   const used = ready.filter(t => t.kind !== 'off'), durs = used.map(t => t.duration).sort((a, b) => a - b), med = durs.length ? durs[Math.floor(durs.length / 2)] : 0;
   const odd = new Map(used.filter(t => Math.abs(t.duration - med) > 0.5).map(t => [t.id, t.duration - med]));
   const silent = ready.filter(t => t.silent);
-  kids.push(h('div', { class: 'tbar' }, player.transport(tracks), h('span', { class: 'grow' }),
+  // pick several tracks and download them as one zip
+  const canPick = s.can.download && ready.length > 0, boxes = new Map(); S.pick = S.pick || new Set();
+  for (const id of [...S.pick]) if (!ready.some(t => t.id === id)) S.pick.delete(id);
+  const pickBar = h('span', { class: 'row', style: 'gap:6px' });
+  const zipUrl = orig => `/api/sessions/${sid}/zip?` + new URLSearchParams({ v: old ? old.v : s.draft ? 'current' : latest ? latest.v : 'current', t: [...S.pick].join(','), orig: orig ? '1' : '0' });
+  const drawPick = () => {
+    if (!canPick) return;
+    const n = S.pick.size, all = n === ready.length;
+    for (const [id, b] of boxes) b.checked = S.pick.has(id);
+    const allBox = h('input', { type: 'checkbox', title: all ? 'Clear the selection' : 'Select every track', onchange: () => { if (all) S.pick.clear(); else ready.forEach(t => S.pick.add(t.id)); drawPick(); } });
+    allBox.checked = all; allBox.indeterminate = n > 0 && !all;
+    fill(pickBar, h('label', { class: 'row note', style: 'gap:4px;cursor:pointer' }, allBox, n ? `${n} selected` : 'Select'),
+      n > 0 && h('button', { class: 'sm on', title: 'Download the selected tracks as one zip of 96 kHz / 24-bit WAV files', onclick: () => { location.href = zipUrl(false); } }, `Download ${n} WAV${n === 1 ? '' : 's'}`),
+      n > 0 && ready.some(t => S.pick.has(t.id) && t.origHash) && h('button', { class: 'sm', title: 'Download the selected tracks as they were uploaded, in one zip', onclick: () => { location.href = zipUrl(true); } }, 'Originals'));
+  };
+  drawPick();
+  kids.push(h('div', { class: 'tbar' }, player.transport(tracks), h('span', { class: 'grow' }), canPick && pickBar,
     editable && tracks.length > 1 && h('button', { class: 'sm', title: 'Put the tracks in instrument order: drums, percussion, bass, guitars, keys, vocals, click & tracks', onclick: () => setOrder([...tracks].sort((a, b) => Object.keys(GROUP).indexOf(a.group) - Object.keys(GROUP).indexOf(b.group) || (a.kind === 'reference') - (b.kind === 'reference')).map(t => t.id)) }, 'Sort by instrument'),
     editable && h('button', { class: 'sm on', onclick: () => file.click() }, '+ Add tracks'), editable && h('button', { class: 'sm', onclick: () => dir.click() }, '+ Folder'), file, dir));
   if (S.up) kids.push(h('div', { class: 'note', id: 'upTxt' }, S.up));
@@ -472,8 +468,10 @@ function tracksSection(s, tracks, editable, old, latest) {
       s.can.download && t.hash && ['Download WAV (96 kHz)', () => { location.href = `/api/sessions/${sid}/files/${t.hash}`; }],
       s.can.download && t.origHash && ['Download original file', () => { location.href = `/api/sessions/${sid}/files/${t.origHash}?orig=1`; }],
       editable && ['-'], editable && ['Remove track', () => act(async () => { S.s = await api('DELETE', `/api/sessions/${sid}/draft/tracks/${t.id}`); }), 'danger']]);
+    const box = canPick && isReady && t.hash ? h('input', { type: 'checkbox', class: 'pick', title: 'Select for download', onchange: () => { box.checked ? S.pick.add(t.id) : S.pick.delete(t.id); drawPick(); } }) : null;
+    if (box) { box.checked = S.pick.has(t.id); boxes.set(t.id, box); }
     const row = h('div', { class: 'trk' + (off ? ' off' : '') + (isRef ? ' ref' : '') + (odd.has(t.id) ? ' odd' : ''), style: `--g:${col}` },
-      editable ? h('span', { class: 'grip', title: 'Drag to reorder' }, '⋮⋮') : h('span'), h('span', { class: 'no' }, n), nameEl, player.buttons(t), wave, h('div', { class: 'acts' }, menu, rep));
+      editable ? h('span', { class: 'grip', title: 'Drag to reorder' }, '⋮⋮') : h('span'), h('span', { class: 'no' }, n), nameEl, player.buttons(t), wave, h('div', { class: 'acts' }, box, menu, rep));
     if (editable) {
       row.draggable = true;
       row.ondragstart = e => { dragId = t.id; row.classList.add('dragging'); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', t.id); };
@@ -560,94 +558,6 @@ function changesText(c) {
   return p.join('. ');
 }
 
-// ---- songs within a long recording: mark them on the waveform; each opens in LiveWebMixer on its own ----
-// All songs of a recording share its one master mix in LiveWebMixer.
-const parseTime = v => { const p = String(v).trim().split(':').map(Number); if (p.some(isNaN)) return NaN; return p.reduce((a, x) => a * 60 + x, 0); };
-const listenEl = new Audio(); listenEl.preload = 'none';
-function sectionsCard(s, latest) {
-  if (!latest) return null;
-  const ts = latest.tracks.filter(t => t.kind !== 'off' && t.hash), dur = Math.max(0, ...ts.map(t => t.duration || 0)), secs = s.sections || [];
-  if (!secs.length && dur < 480) return null;
-  const canEdit = s.can.edit, sid = s.id, W = () => cv.clientWidth || 800;
-  if (!S.sec || S.sec.sid !== sid) S.sec = { sid, sel: null, listen: (ts.find(t => t.kind === 'reference') || ts.find(t => /\b(main|mix|lr|l ?r|stereo|board|2 ?mix|program)\b/i.test(t.name)) || ts[0] || {}).id };   // listen to a full mix when there is one
-  const st = S.sec, lt = ts.find(t => t.id === st.listen) || ts[0];
-  const src = lt ? `/media/preview/${lt.hash}?s=${sid}` : ''; if (lt && !listenEl.src.endsWith(src)) { listenEl.pause(); listenEl.src = src; }
-  const cv = h('canvas', { class: 'overview' }); cv.addEventListener('redraw', () => draw());
-  const x2t = x => Math.max(0, Math.min(dur, x / W() * dur)), t2x = t => t / dur * W();
-  let pk = null;
-  const draw = () => {
-    if (!cv.isConnected) return;
-    const dpr = devicePixelRatio || 1, w = cv.clientWidth, hh = cv.clientHeight; if (cv.width !== Math.round(w * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(hh * dpr); }
-    const g = cv.getContext('2d'), css = getComputedStyle(document.documentElement), X = t => t / dur * cv.width; g.clearRect(0, 0, cv.width, cv.height);
-    secs.forEach((x, i) => { g.fillStyle = i % 2 ? '#4c8dff22' : '#12a59422'; g.fillRect(X(x.start), 0, X(x.end) - X(x.start), cv.height); });
-    if (pk) { g.fillStyle = css.getPropertyValue('--dim'); for (let x = 0; x < cv.width; x++) { const v = Math.sqrt(pk[Math.floor(x / cv.width * pk.length)] / 100), y = Math.max(1, v * cv.height * 0.85); g.fillRect(x, (cv.height - y) / 2, 1, y); } }
-    g.font = `${11 * dpr}px system-ui`; secs.forEach((x, i) => { g.fillStyle = i % 2 ? '#4c8dff' : '#12a594'; g.fillRect(X(x.start), 0, Math.max(dpr, X(x.end) - X(x.start)), 3 * dpr); g.fillRect(X(x.start), 0, dpr, cv.height); g.fillStyle = css.getPropertyValue('--fg'); g.fillText(x.name, X(x.start) + 4 * dpr, 15 * dpr, Math.max(0, X(x.end) - X(x.start) - 6 * dpr)); });
-    if (st.sel) { g.fillStyle = '#ffc53d33'; g.fillRect(X(st.sel.start), 0, X(st.sel.end) - X(st.sel.start), cv.height); g.fillStyle = '#ffc53d'; g.fillRect(X(st.sel.start), 0, 2 * dpr, cv.height); g.fillRect(X(st.sel.end) - 2 * dpr, 0, 2 * dpr, cv.height); }
-    g.fillStyle = css.getPropertyValue('--fg'); g.fillRect(X(listenEl.currentTime || 0), 0, Math.max(1, dpr), cv.height);
-    tm.textContent = `${fmtTime(listenEl.currentTime)} / ${fmtTime(dur)}` + (st.sel ? ` · selected ${fmtTime(st.sel.start)}–${fmtTime(st.sel.end)} (${fmtTime(st.sel.end - st.sel.start)})` : '');
-  };
-  // waveform of the reference mix if there is one, else the loudest of all tracks at each point
-  const src2 = ts.find(t => t.kind === 'reference') ? [ts.find(t => t.kind === 'reference')] : ts;
-  Promise.all(src2.map(t => peaks(`/media/peaks/${t.hash}?s=${sid}`).then(p => ({ p, d: t.duration })))).then(list => {
-    const N = 2000; pk = new Array(N).fill(0);
-    for (const { p, d } of list) if (p) for (let i = 0; i < N; i++) { const tt = i / N * dur; if (tt < d) pk[i] = Math.max(pk[i], p.p[Math.min(p.p.length - 1, Math.floor(tt / d * p.p.length))]); }
-    draw();
-  });
-  // mouse: drag on the waveform to select a song, drag a song's edge to move it, click to listen from there
-  let drag = null;
-  cv.onpointerdown = e => {
-    const r = cv.getBoundingClientRect(), x = e.clientX - r.left, t = x2t(x); cv.setPointerCapture(e.pointerId);
-    const edge = st.sel && (Math.abs(t2x(st.sel.start) - x) < 7 ? 'start' : Math.abs(t2x(st.sel.end) - x) < 7 ? 'end' : null);
-    drag = edge ? { edge } : { from: t, x, moved: false };
-  };
-  cv.onpointermove = e => {
-    const r = cv.getBoundingClientRect(), x = e.clientX - r.left, t = x2t(x);
-    cv.style.cursor = st.sel && (Math.abs(t2x(st.sel.start) - x) < 7 || Math.abs(t2x(st.sel.end) - x) < 7) ? 'ew-resize' : 'crosshair';
-    if (!drag || !canEdit) return;
-    if (drag.edge) { st.sel[drag.edge] = t; if (st.sel.end < st.sel.start) [st.sel.start, st.sel.end, drag.edge] = [st.sel.end, st.sel.start, drag.edge === 'start' ? 'end' : 'start']; draw(); return; }
-    if (Math.abs(x - drag.x) > 4) { drag.moved = true; st.sel = { start: Math.min(drag.from, t), end: Math.max(drag.from, t), id: null, name: st.sel && !st.sel.id ? st.sel.name : '' }; draw(); }
-  };
-  cv.onpointerup = e => {
-    const r = cv.getBoundingClientRect(), t = x2t(e.clientX - r.left), d = drag; drag = null;
-    if (d && !d.edge && !d.moved) {   // a click: select the song under it (or clear), and listen from there
-      const hit = secs.find(x => t >= x.start && t <= x.end); st.sel = hit ? { ...hit } : (st.sel && !st.sel.id && t >= st.sel.start && t <= st.sel.end ? st.sel : null);
-      listenEl.currentTime = t; render(); return;
-    }
-    if (d) render();
-  };
-  listenEl.ontimeupdate = draw; listenEl.onplay = listenEl.onpause = () => { const b = $('#lsPlay'); if (b) b.textContent = listenEl.paused ? '▶ Listen' : '❚❚ Pause'; };
-  const tm = h('span', { class: 'note', style: 'font-variant-numeric:tabular-nums' });
-  const save = list => act(async () => { S.s = await api('PATCH', '/api/sessions/' + sid, { sections: list }); });
-  // the editor for the selection
-  let form = null;
-  if (st.sel && canEdit) {
-    const nm = h('input', { type: 'text', class: 'grow', placeholder: 'Song name', value: st.sel.name || '' }), a = h('input', { type: 'text', value: fmtTime(st.sel.start), style: 'width:80px' }), b = h('input', { type: 'text', value: fmtTime(st.sel.end), style: 'width:80px' });
-    nm.oninput = () => { st.sel.name = nm.value; };
-    const sync = () => { const x = parseTime(a.value), y = parseTime(b.value); if (isFinite(x) && isFinite(y) && y > x) { st.sel.start = x; st.sel.end = y; draw(); } };
-    a.onchange = b.onchange = sync;
-    const ok = () => { sync(); if (!nm.value.trim()) { nm.focus(); return; } const item = { id: st.sel.id, name: nm.value.trim(), start: st.sel.start, end: st.sel.end }; const list = st.sel.id ? secs.map(x => x.id === st.sel.id ? item : x) : [...secs, item]; st.sel = null; save(list); };
-    nm.onkeydown = e => { if (e.key === 'Enter') ok(); };
-    form = h('div', { class: 'draft', style: 'margin-top:8px' }, h('div', { class: 'row' }, nm, h('span', { class: 'note' }, 'from'), a, h('span', { class: 'note' }, 'to'), b,
-      h('button', { class: 'on', onclick: ok }, st.sel.id ? 'Save song' : 'Add song'),
-      h('button', { onclick: () => { listenEl.currentTime = st.sel.start; listenEl.play(); } }, '▶ From start'),
-      st.sel.id && h('button', { class: 'danger', onclick: () => { const x = st.sel.id; st.sel = null; save(secs.filter(z => z.id !== x)); } }, 'Delete'),
-      h('button', { onclick: () => { st.sel = null; render(); } }, 'Cancel')));
-  }
-  const pick = h('select', { class: 'sm', onchange: () => { st.listen = pick.value; render(); } }, ts.map(t => h('option', { value: t.id, selected: lt && t.id === lt.id }, (t.kind === 'reference' ? 'REF ' : '') + t.name)));
-  const card = h('div', { class: 'card' }, h('h2', {}, `Songs in this recording · ${secs.length}`),
-    h('div', { class: 'note', style: 'margin-bottom:8px' }, canEdit ? 'Listen, then drag across the waveform to mark a song (drag its yellow edges to fine-tune). Each song opens in LiveWebMixer on its own, and all of them share this recording\'s master mix.' : 'Each song opens in LiveWebMixer on its own; they share this recording\'s master mix.'),
-    h('div', { class: 'row', style: 'margin-bottom:6px' }, h('button', { class: 'sm on', id: 'lsPlay', onclick: () => listenEl.paused ? listenEl.play() : listenEl.pause() }, listenEl.paused ? '▶ Listen' : '❚❚ Pause'), h('span', { class: 'note' }, 'to'), pick, tm),
-    cv, form,
-    secs.length ? h('div', { style: 'margin-top:8px' }, secs.map((x, i) => h('div', { class: 'li click' + (st.sel && st.sel.id === x.id ? ' on' : ''), style: 'cursor:pointer', onclick: () => { st.sel = { ...x }; listenEl.currentTime = x.start; render(); } },
-      h('span', { class: 'chip', style: `background:${i % 2 ? '#4c8dff33' : '#12a59433'}` }, String(i + 1)), h('b', { class: 'grow' }, x.name),
-      h('span', { class: 'note', style: 'font-variant-numeric:tabular-nums' }, `${fmtTime(x.start)}–${fmtTime(x.end)} · ${fmtTime(x.end - x.start)}`),
-      h('button', { class: 'sm', title: 'Listen from the start of this song', onclick: e => { e.stopPropagation(); listenEl.currentTime = x.start; listenEl.play(); } }, '▶'),
-      canMix() && h('button', { class: 'sm on', title: 'Open just this song in LiveWebMixer', onclick: e => { e.stopPropagation(); openInMixer(sid, latest.v, x.id); } }, 'Mix ▸')))) : null);
-  requestAnimationFrame(draw);
-  return card;
-}
-window.addEventListener('resize', () => { const c = document.querySelector('canvas.overview'); if (c) c.dispatchEvent(new Event('redraw')); });
-
 // ---- versions ----
 function versionsCard(s, shown) {
   if (!s.versions.length) return null;
@@ -659,42 +569,50 @@ function versionsCard(s, shown) {
     v.v !== shown && h('button', { class: 'sm', onclick: () => go(v === latest ? `#/s/${s.id}` : `#/s/${s.id}/${v.v}`) }, v === latest ? 'Latest' : 'View'))));
 }
 
-// ---- mixes ----
-function mixesCard(s) {
-  const sid = s.id;
-  return h('div', { class: 'card' }, h('h2', {}, 'Mixes'),
-    !S.mixes.length ? h('div', { class: 'note' }, s.can.mix ? 'No mixes yet. Mixes made in LiveWebMixer are saved here, one per person for each version.' : 'No mixes you can see yet.') :
-    S.mixes.map(m => h('div', { class: 'item' }, h('div', { class: 'row' },
-      h('b', { class: 'grow' }, m.name, m.reference && h('span', { class: 'chip teal', style: 'margin-left:6px' }, 'Reference')),
-      m.lwm && m.by === S.user.id && mixButton(sid, m.version, s.ready[m.version]),
-      menuButton([
-        s.can.edit && [m.reference ? 'Unmark as reference' : 'Mark as reference (everyone can see it)', () => act(async () => { await api('PATCH', `/api/sessions/${sid}/mixes/${m.id}`, { reference: !m.reference }); await loadSession(sid); })],
-        (m.by === S.user.id || S.user.admin) && ['Rename…', () => { const n = prompt('Mix name', m.name); n && act(async () => { await api('PATCH', `/api/sessions/${sid}/mixes/${m.id}`, { name: n }); await loadSession(sid); }); }],
-        ['Download settings (JSON)', () => { location.href = `/api/sessions/${sid}/mixes/${m.id}/download`; }],
-        (m.by === S.user.id || s.can.delete) && ['Delete', () => confirm(`Delete the mix "${m.name}"?`) && act(async () => { await api('DELETE', `/api/sessions/${sid}/mixes/${m.id}`); await loadSession(sid); }), 'danger']])),
-      h('div', { class: 'note' }, `${m.byName} · made on v${m.version} · saved ${fmtWhen(m.updated)}`))));
-}
-
-// ---- recordings (Main LR from LiveWebMixer, for review) ----
-function recordingsCard(s) {
-  const sid = s.id;
-  return h('div', { class: 'card' }, h('h2', {}, 'Recordings'),
-    !S.recs.length ? h('div', { class: 'note' }, 'No recordings yet. In LiveWebMixer press Record: the Main LR mix is recorded while it plays and saved here for review.') :
-    S.recs.map(r => {
-      const v = s.versions.find(x => x.v === r.version), ref = v && v.tracks.find(t => t.kind === 'reference');
+// ---- bus mixes: upload an L/R (or any bus) mix to a session and review it ----
+function busCard(s) {
+  const sid = s.id, latest = s.versions[s.versions.length - 1];
+  return h('div', { class: 'card' }, h('div', { class: 'row', style: 'margin-bottom:6px' }, h('h2', { class: 'grow', style: 'margin:0' }, `Bus mixes · ${S.bus.length}`),
+      s.can.bus && latest && h('button', { class: 'sm on', onclick: () => busDialog(s) }, '+ Log a bus mix')),
+    !S.bus.length ? h('div', { class: 'note' }, s.can.bus ? (latest ? 'None yet. Log a mix of this session (an L/R recording, a stem bus, a student\'s mix) to play it, compare it with the reference and leave review notes.' : 'Save a version of this session first.') : 'No bus mixes you can see yet.') :
+    S.bus.map(r => {
+      const v = s.versions.find(x => x.v === r.version), ref = v && v.tracks.find(t => t.kind === 'reference'), mine = r.by === S.user.id || S.user.admin;
       const notes = s.can.edit && h('textarea', { placeholder: 'Review notes for ' + r.byName, style: 'width:100%;min-height:60px;margin-top:6px' }, r.notes);
-      if (notes) notes.onchange = () => act(async () => { const j = await api('PATCH', `/api/sessions/${sid}/recordings/${r.id}`, { notes: notes.value }); Object.assign(r, j); }, false);
+      if (notes) notes.onchange = () => act(async () => { const j = await api('PATCH', `/api/sessions/${sid}/busmixes/${r.id}`, { notes: notes.value }); Object.assign(r, j); }, false);
       return h('div', { class: 'item' },
         h('div', { class: 'row' }, h('b', { class: 'grow' }, r.name),
           menuButton([
-            (r.by === S.user.id || S.user.admin) && ['Rename…', () => { const n = prompt('Recording name', r.name); n && act(async () => { await api('PATCH', `/api/sessions/${sid}/recordings/${r.id}`, { name: n }); await loadSession(sid); }); }],
-            (s.can.download || r.by === S.user.id) && ['Download WAV', () => { location.href = `/api/sessions/${sid}/recordings/${r.id}/download`; }],
-            (r.by === S.user.id || s.can.delete) && ['Delete', () => confirm(`Delete the recording "${r.name}"?`) && act(async () => { recPlayer.stop(); await api('DELETE', `/api/sessions/${sid}/recordings/${r.id}`); await loadSession(sid); }), 'danger']])),
-        h('div', { class: 'note' }, `${r.byName} · v${r.version}${r.section ? ' · ' + r.section : ''}${r.mixName ? ' · mix "' + r.mixName + '"' : ''} · ${fmtWhen(r.created)} · ${fmtTime(r.duration)}${r.start ? ' · starts at ' + fmtTime(r.start) + ' in the song' : ''}`),
+            mine && ['Rename…', () => { const n = prompt('Name', r.name); n && act(async () => { await api('PATCH', `/api/sessions/${sid}/busmixes/${r.id}`, { name: n }); await loadSession(sid); }); }],
+            mine && ['Change its note…', () => { const n = prompt('Note', r.description || ''); n != null && act(async () => { await api('PATCH', `/api/sessions/${sid}/busmixes/${r.id}`, { description: n }); await loadSession(sid); }); }],
+            (s.can.download || r.by === S.user.id) && ['Download ' + (r.ext || '').slice(1).toUpperCase(), () => { location.href = `/api/sessions/${sid}/busmixes/${r.id}/download`; }],
+            (r.by === S.user.id || s.can.delete) && ['Delete', () => confirm(`Delete the bus mix "${r.name}"?`) && act(async () => { recPlayer.stop(); await api('DELETE', `/api/sessions/${sid}/busmixes/${r.id}`); await loadSession(sid); }), 'danger']])),
+        h('div', { class: 'note' }, [r.byName, r.version && 'v' + r.version, r.recorded ? 'recorded ' + fmtDay(r.recorded) : 'logged ' + fmtWhen(r.created), fmtTime(r.duration), r.format].filter(Boolean).join(' · ')),
+        r.description && h('div', { class: 'ro', style: 'margin-top:4px' }, r.description),
         recPlayer.ui(sid, r, ref),
         notes || (r.notes ? h('div', { class: 'review' }, r.notes) : null),
         r.notesAt && h('div', { class: 'note', style: 'margin-top:4px' }, `Review by ${r.notesByName} · ${fmtWhen(r.notesAt)}`));
     }));
+}
+function busDialog(s) {
+  const d = $('#dlg'), latest = s.versions[s.versions.length - 1];
+  const file = h('input', { type: 'file', accept: 'audio/*,.wav,.aif,.aiff,.flac,.mp3,.m4a,.ogg,.opus,.caf' });
+  const name = h('input', { type: 'text', placeholder: 'e.g. Sunday L/R, Sam\'s mix, Vocal bus' }), note = h('textarea', { placeholder: 'Anything about it (optional): which bus, who mixed it, what to listen for' });
+  const ver = h('select', {}, [...s.versions].reverse().map(v => h('option', { value: v.v }, 'v' + v.v + (v === latest ? ' (latest)' : ''))));
+  const date = h('input', { type: 'date' }), msg = h('div', { class: 'note', style: 'margin-top:6px' });
+  file.onchange = () => { const f = file.files[0]; if (f) { if (!name.value) name.value = f.name.replace(/\.[^.]+$/, '').replace(/[_]+/g, ' '); if (!date.value) date.value = fileDate(f); } };
+  const go = h('button', { class: 'on', onclick: () => {
+    const f = file.files[0]; if (!f) { msg.textContent = 'Choose the audio file first.'; return; }
+    go.disabled = true;
+    const x = new XMLHttpRequest(), qs = new URLSearchParams({ file: f.name, name: name.value.trim(), note: note.value, version: ver.value, date: date.value });
+    x.open('PUT', `/api/sessions/${s.id}/busmixes?${qs}`); x.setRequestHeader('x-livevault', '1');
+    x.upload.onprogress = e => { msg.textContent = `Uploading… ${Math.round(e.loaded / Math.max(1, e.total) * 100)}%`; };
+    x.onload = async () => { if (x.status === 200) { d.close(); await loadSession(s.id); render(); } else { let m = 'Upload failed'; try { m = JSON.parse(x.responseText).error || m; } catch {} msg.textContent = m; go.disabled = false; } };
+    x.onerror = () => { msg.textContent = 'Upload failed: connection lost'; go.disabled = false; };
+    x.send(f);
+  } }, 'Upload');
+  fill(d, h('h2', {}, 'Log a bus mix'), field('Audio file (WAV, MP3, …)', file), field('Name', name), h('div', { class: 'two' }, field('Mix of version', ver), field('Recorded', date)), field('Note', note),
+    h('div', { class: 'row' }, go, h('span', { class: 'grow' }), h('button', { onclick: () => d.close() }, 'Cancel')), msg);
+  d.showModal();
 }
 
 // =====================================================================================
@@ -758,7 +676,7 @@ const player = {
   transport(tracks) {
     const listen = tracks.filter(t => t.kind !== 'off'); if (!listen.length || listen.some(t => !t.hash || (t.status && t.status !== 'ready'))) return null;
     const mem = listen.reduce((n, t) => n + t.duration * 48000 * 4 * (t.channels > 1 ? 2 : 1), 0);
-    if (mem > 1.5e9) return h('span', { class: 'note' }, `Too long to preview every track at once (it would need ${fmtMB(mem)} of memory). Use the song finder below to listen and mark songs.`);
+    if (mem > 1.5e9) return h('span', { class: 'note' }, `Too long to preview every track at once (it would need ${fmtMB(mem)} of memory); download the tracks you want to hear.`);
     const hasRef = tracks.some(t => t.kind === 'reference');
     const play = h('button', { class: 'on', style: 'min-width:120px', onclick: () => this.playing ? this.pause() : this.play() });
     const time = h('span', { class: 'time' }), seek = h('input', { type: 'range', class: 'seek', min: 0, max: Math.max(1, this.dur), step: 0.05, value: this.off });
@@ -803,13 +721,13 @@ const recPlayer = {
   cur: null,
   stop() { if (this.cur) { this.cur.a.pause(); this.cur.b && this.cur.b.pause(); this.cur.sync(); this.cur = null; } },
   ui(sid, r, ref) {
-    const a = new Audio(); a.preload = 'none'; a.src = `/media/rec/${sid}/${r.id}`;
+    const a = new Audio(); a.preload = 'none'; a.src = `/media/bus/${sid}/${r.id}`;
     const b = ref ? new Audio() : null; if (b) { b.preload = 'none'; b.src = `/media/preview/${ref.hash}?s=${sid}`; b.muted = true; }
     const cv = h('canvas', { class: 'wave', style: 'margin-top:6px' }); let pk = null, abRef = false;
     const play = h('button', { class: 'sm on', style: 'min-width:64px' }, 'Play'), time = h('span', { class: 'note', style: 'font-variant-numeric:tabular-nums' }, fmtTime(0) + ' / ' + fmtTime(r.duration));
-    const ab = b && h('button', { class: 'sm', title: 'Switch between this recording and the reference mix at the same point' }, 'Reference A/B');
+    const ab = b && h('button', { class: 'sm', title: 'Switch between this bus mix and the session\'s reference mix at the same point' }, 'Reference A/B');
     const me = { a, b, sync: () => { play.textContent = a.paused ? 'Play' : 'Pause'; } };
-    const align = () => { if (b && Math.abs(b.currentTime - (a.currentTime + r.start)) > 0.06) b.currentTime = a.currentTime + r.start; };
+    const align = () => { if (b && Math.abs(b.currentTime - a.currentTime) > 0.06) b.currentTime = a.currentTime; };
     const draw = () => { time.textContent = fmtTime(a.currentTime) + ' / ' + fmtTime(r.duration); drawWave(cv, pk, a.currentTime / (r.duration || 1), abRef ? '--faint' : '--teal'); };
     play.onclick = () => { if (a.paused) { if (this.cur && this.cur !== me) this.stop(); player.pause(); this.cur = me; align(); a.play(); b && b.play().catch(() => {}); } else { a.pause(); b && b.pause(); } me.sync(); };
     if (ab) ab.onclick = () => { abRef = !abRef; ab.classList.toggle('on', abRef); a.muted = abRef; b.muted = !abRef; align(); draw(); };
@@ -817,8 +735,8 @@ const recPlayer = {
     a.ontimeupdate = () => { draw(); if (b && !a.paused) { align(); } };
     a.onseeked = () => { align(); draw(); };
     cv.onclick = e => { const rc = cv.getBoundingClientRect(); a.currentTime = (e.clientX - rc.left) / rc.width * r.duration; };
-    peaks(`/media/rec/${sid}/${r.id}/peaks`).then(p => { pk = p; draw(); });
-    return h('div', {}, cv, h('div', { class: 'row', style: 'margin-top:4px' }, play, time, ab, !ref && h('span', { class: 'note' }, 'This version has no reference mix to compare with.')));
+    peaks(`/media/bus/${sid}/${r.id}/peaks`).then(p => { pk = p; draw(); });
+    return h('div', {}, cv, h('div', { class: 'row', style: 'margin-top:4px' }, play, time, ab, !ref && h('span', { class: 'note' }, 'No reference mix in that version to compare with.')));
   },
 };
 
@@ -854,17 +772,11 @@ async function usersPage(main) {
 async function settingsPage(main) {
   if (!S.user.admin) return go('#/');
   const j = await api('GET', '/api/settings'), st = await api('GET', '/api/storage'), c = j.settings;
-  const lwm = h('input', { type: 'text', value: c.lwmUrl, placeholder: 'https://truenas.local:9443' });
-  const vu = h('input', { type: 'text', value: c.vaultUrl || '', placeholder: `${location.protocol}//${location.host} (the address you are using now)` });
   const keep = h('input', { type: 'checkbox', checked: c.keepOriginals });
   const ws = h('select', {}, Object.entries(TYPE).map(([v, l]) => h('option', { value: v, selected: c.watchSource === v }, l)));
   let saved = '';
-  const save = () => act(async () => { await api('PUT', '/api/settings', { lwmUrl: lwm.value, vaultUrl: vu.value, keepOriginals: keep.checked, watchSource: ws.value }); S.msg = ''; saved = 'Saved'; });
+  const save = () => act(async () => { await api('PUT', '/api/settings', { keepOriginals: keep.checked, watchSource: ws.value }); S.msg = ''; saved = 'Saved'; });
   fill(main, h('div', { class: 'page one' }, S.msg && h('div', { class: 'errbox' }, S.msg),
-    h('div', { class: 'card' }, h('h2', {}, 'LiveWebMixer'),
-      field('LiveWebMixer address (as your browser opens it)', lwm),
-      field('LiveVault address for LiveWebMixer (optional)', vu),
-      h('div', { class: 'note' }, 'Open in LiveWebMixer (on every session and in the library) opens LiveWebMixer in a new tab and connects it as the person who clicked: no tokens to copy. LiveWebMixer reaches LiveVault at the address the browser is using, unless you fill in the one above (use it if the browser opens LiveVault by a name the LiveWebMixer container cannot look up, such as truenas.local).')),
     h('div', { class: 'card' }, h('h2', {}, 'Imports'),
       h('label', { class: 'row', style: 'margin-bottom:8px' }, keep, h('span', {}, 'Keep the original file when it was not already a 96 kHz WAV')),
       field('Type for sessions from the watch folder', ws),
@@ -873,10 +785,10 @@ async function settingsPage(main) {
         'Watch folder is off. Mount a folder (for example an SMB share) at /watch in the container to turn it on.')),
     h('div', { class: 'row' }, h('button', { class: 'on', onclick: save }, 'Save settings'), h('span', { class: 'ok' }, saved)),
     h('div', { class: 'card' }, h('h2', {}, 'Storage'),
-      [['Sessions', String(st.sessions)], ['Tracks (96 kHz WAV)', fmtMB(st.audio)], ['Originals', fmtMB(st.originals)], ['Previews and waveforms', fmtMB(st.previews)], ['Recordings', fmtMB(st.recordings)], ['Mixes', fmtMB(st.mixes)], st.free != null && ['Free space', fmtMB(st.free)]]
+      [['Sessions', String(st.sessions)], ['Tracks (96 kHz WAV)', fmtMB(st.audio)], ['Originals', fmtMB(st.originals)], ['Previews and waveforms', fmtMB(st.previews)], ['Bus mixes', fmtMB(st.busmixes)], st.free != null && ['Free space', fmtMB(st.free)]]
         .filter(Boolean).map(([k, v]) => h('div', { class: 'stat' }, h('span', {}, k), h('b', {}, v))),
       st.libraryError && h('div', { class: 'errbox', style: 'margin-top:8px' }, st.libraryError),
-      h('div', { class: 'note', style: 'margin-top:8px' }, st.library ? `Audio is on the library drive (${st.library.path}${st.library.free != null ? ', ' + fmtMB(st.library.free) + ' free' : ''}). Each session has a readable folder there, with one folder per version, Recordings and Mixes; share the dataset over SMB read-only to browse it.` :
+      h('div', { class: 'note', style: 'margin-top:8px' }, st.library ? `Audio is on the library drive (${st.library.path}${st.library.free != null ? ', ' + fmtMB(st.library.free) + ' free' : ''}). Each session has a readable folder there, with one folder per version and a Bus mixes folder; share the dataset over SMB read-only to browse it.` :
         'Audio is in the app\'s Docker volume. Mount a dataset at /library to keep it on a drive you can browse over SMB, with a readable folder per session.'),
       st.library && h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { onclick: () => act(async () => { const r = await api('POST', '/api/storage/library'); alert(`Library folders rebuilt (${r.folders} sessions).`); }) }, 'Rebuild library folders'),
         h('span', { class: 'note' }, 'Only needed if files in the session folders were moved or deleted by hand.')),
@@ -888,21 +800,13 @@ async function settingsPage(main) {
 // My account
 // =====================================================================================
 async function mePage(main) {
-  const toks = (await api('GET', '/api/me/tokens')).tokens;
-  const tokName = h('input', { type: 'text', class: 'grow', placeholder: 'Token name, e.g. LiveWebMixer on TrueNAS' });
   const dn = h('input', { type: 'text', value: S.user.display }), op = h('input', { type: 'password', placeholder: 'Current password' }), np = h('input', { type: 'password', placeholder: 'New password (8+ characters)' });
   let ok = '';
   const draw = () => fill(main, h('div', { class: 'page one', style: 'max-width:520px' }, S.msg && h('div', { class: 'errbox' }, S.msg),
     h('div', { class: 'card' }, h('h2', {}, 'My account'), h('div', { class: 'note', style: 'margin-bottom:8px' }, 'Signed in as ' + S.user.username),
       field('Display name', dn), field('Change password', h('div', { class: 'col', style: 'gap:6px' }, op, np)),
       h('div', { class: 'row' }, h('button', { class: 'on', onclick: async () => { try { S.msg = ''; const body = { display: dn.value }; if (np.value) Object.assign(body, { password: np.value, oldPassword: op.value }); S.user = (await api('PATCH', '/api/me', body)).user; ok = 'Saved'; op.value = np.value = ''; renderNav(); } catch (e) { S.msg = e.message; } draw(); } }, 'Save'), h('span', { class: 'ok' }, ok), h('span', { class: 'grow' }),
-        h('button', { class: 'danger', onclick: async () => { await api('POST', '/api/logout').catch(() => {}); S.user = null; location.hash = ''; render(); } }, 'Sign out'))),
-    h('div', { class: 'card' }, h('h2', {}, 'Access tokens'),
-      h('div', { class: 'note', style: 'margin-bottom:8px' }, 'A token lets LiveWebMixer reach LiveVault as you, with your permissions: it sees the sessions you can see and saves mixes and recordings under your name. Paste it into LiveWebMixer > Setup > LiveVault library > Connection. Remove a token to cut that mixer off.'),
-      newTok && h('div', { class: 'draft' }, h('div', { class: 'note' }, 'Copy this token now. It is not shown again.'), h('div', { class: 'row', style: 'margin-top:6px' }, h('input', { type: 'text', readOnly: true, value: newTok, class: 'grow', onfocus: e => e.target.select() }), h('button', { class: 'sm', onclick: () => navigator.clipboard && navigator.clipboard.writeText(newTok) }, 'Copy'))),
-      toks.map(t => h('div', { class: 'li row', style: 'padding:6px 0;border-top:1px solid var(--line)' }, h('b', { class: 'grow' }, t.name), h('span', { class: 'note' }, `made ${fmtDate(t.created)} · ${t.used ? 'last used ' + fmtWhen(t.used) : 'not used yet'}`),
-        h('button', { class: 'sm danger', onclick: () => confirm(`Remove the token "${t.name}"? Anything using it stops working.`) && act(async () => { await api('DELETE', '/api/me/tokens/' + t.id); }) }, 'Remove'))),
-      h('div', { class: 'row', style: 'margin-top:8px' }, tokName, h('button', { class: 'on', onclick: () => act(async () => { const r = await api('POST', '/api/me/tokens', { name: tokName.value }); newTok = r.token; }, false).then(() => mePage(main)) }, 'Make a token')))));
+        h('button', { class: 'danger', onclick: async () => { await api('POST', '/api/logout').catch(() => {}); S.user = null; location.hash = ''; render(); } }, 'Sign out')))));
   draw();
 }
 

@@ -1,5 +1,5 @@
 // Smoke test: start the server on a temp folder and exercise the API end to end
-// (sign-in, permissions, uploads and 96 kHz conversion, versions, licenses, the LiveWebMixer link, mixes, recordings, watch folder).
+// (sign-in, permissions, uploads and 96 kHz conversion, versions, licenses, zip downloads, bus mixes, watch folder, library folders, imports).
 'use strict';
 const { spawn, spawnSync } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path'), assert = require('assert');
@@ -17,6 +17,7 @@ function client() {
     const text = await r.text(); let body = null; try { body = JSON.parse(text); } catch { body = text; }
     return { status: r.status, body };
   };
+  req.cookie = () => cookie;
   return req;
 }
 const tone = (f, rate, ch, d = 1) => { const out = path.join(data, `t${f}-${rate}-${ch}.wav`); assert.strictEqual(spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', `sine=f=${f}:d=${d}:sample_rate=${rate}`, ...(ch > 2 ? ['-af', `pan=${ch}c|` + [...Array(ch).keys()].map(i => `c${i}=c0`).join('|')] : ['-ac', String(ch)]), out]).status, 0); return fs.readFileSync(out); };
@@ -26,11 +27,16 @@ async function untilReady(A, sid) { for (let i = 0; i < 200; i++) { const s = (a
   for (const f of ['server.js']) assert.strictEqual(spawnSync(process.execPath, ['--check', path.join(root, f)]).status, 0, f + ' has a syntax error');
   for (const f of fs.readdirSync(path.join(root, 'public/js'))) { const t = path.join(data, f.replace('.js', '.mjs')); fs.writeFileSync(t, fs.readFileSync(path.join(root, 'public/js', f))); assert.strictEqual(spawnSync(process.execPath, ['--check', t]).status, 0, f + ' has a syntax error'); }
   fs.mkdirSync(watch); const lib = path.join(data, 'lib'); fs.mkdirSync(lib); const imp = path.join(data, 'import');
+  for (const d of ['mixer/ab', 'mixes/x', 'recordings/x']) fs.mkdirSync(path.join(data, 'd', d), { recursive: true });
+  fs.mkdirSync(path.join(lib, '.livevault', 'recordings'), { recursive: true });
   const srv = spawn(process.execPath, [path.join(root, 'server.js')], { env: { ...process.env, DATA_DIR: path.join(data, 'd'), LIBRARY_DIR: lib, IMPORT_DIR: imp, WATCH_DIR: watch, WATCH_SCAN_MS: '300', PORT: port, HTTPS_PORT: '0' }, stdio: 'inherit' });
   try {
     for (let i = 0; i < 50; i++) { try { await fetch(base + '/api/state'); break; } catch { await sleep(100); } }
     const A = client(), T = client(), anon = client();
     let r = await A('GET', '/api/state'); assert.strictEqual(r.body.needsSetup, true); assert.strictEqual(r.body.watch, true);
+    for (let i = 0; i < 30 && fs.existsSync(path.join(data, 'd', 'recordings')); i++) await sleep(100);
+    for (const d of ['mixer', 'mixes', 'recordings']) assert.ok(!fs.existsSync(path.join(data, 'd', d)), 'old ' + d + ' folder removed');
+    assert.ok(!fs.existsSync(path.join(lib, '.livevault', 'recordings')), 'old recordings on the drive removed');
     assert.strictEqual((await fetch(base + '/')).status, 200);
     assert.strictEqual((await fetch(base + '/../server.js')).status, 404);
     assert.strictEqual((await anon('GET', '/api/sessions')).status, 401);
@@ -113,72 +119,43 @@ async function untilReady(A, sid) { for (let i = 0; i < 200; i++) { const s = (a
       assert.strictEqual((await A('GET', `/api/sessions/${sid}/files/${h}`)).status, 200);
       assert.strictEqual((await A('GET', `/api/sessions/${sid}/files/${ts[0].origHash}?orig=1`)).status, 200);
 
-      // LiveVault API v1 for LiveWebMixer, with the trainee's personal access token
-      assert.strictEqual((await T('POST', `/api/sessions/${sid}/open`, {})).status, 400, 'needs the LiveWebMixer address');
-      await A('PUT', '/api/settings', { lwmUrl: 'https://mixer.local:9443' });
-      r = await T('POST', `/api/sessions/${sid}/open`, { version: '1.0.1' });
-      { // the link connects LiveWebMixer as the person who clicked: it carries LiveVault's address and a fresh personal token
-        const u = new URL(r.body.url), hp = new URLSearchParams(u.hash.slice(1));
-        assert.strictEqual(u.origin, 'https://mixer.local:9443'); assert.strictEqual(hp.get('vault'), sid); assert.strictEqual(hp.get('version'), '1.0.1'); assert.strictEqual(hp.get('lv'), base);
-        const info = await (await fetch(base + '/api/v1/info', { headers: { Authorization: 'Bearer ' + hp.get('token') } })).json(); assert.strictEqual(info.user, 'Trainee');
-        const r2 = await T('POST', `/api/sessions/${sid}/open`, { version: '1.0.1' }), t2 = new URLSearchParams(new URL(r2.body.url).hash.slice(1)).get('token');
-        assert.strictEqual((await fetch(base + '/api/v1/info', { headers: { Authorization: 'Bearer ' + hp.get('token') } })).status, 401, 'the previous link token is replaced');
-        assert.strictEqual((await fetch(base + '/api/v1/info', { headers: { Authorization: 'Bearer ' + t2 } })).status, 200);
-        assert.strictEqual((await T('GET', '/api/me/tokens')).body.tokens.length, 1);
+      // several tracks in one zip
+      { const vv = (await A('GET', '/api/sessions/' + sid)).body.versions, v101 = vv.find(x => x.v === '1.0.1'), v100 = vv.find(x => x.v === '1.0.0');
+        assert.strictEqual((await T('GET', `/api/sessions/${sid}/zip?v=1.0.1`)).status, 403, 'trainee cannot download');
+        const z = await fetch(`${base}/api/sessions/${sid}/zip?v=1.0.1&t=${v101.tracks[0].id},${v101.tracks[6].id}`, { headers: { Cookie: A.cookie() } });
+        assert.strictEqual(z.status, 200); assert.strictEqual(z.headers.get('content-type'), 'application/zip');
+        const zf = path.join(data, 'pick.zip'); fs.writeFileSync(zf, Buffer.from(await z.arrayBuffer()));
+        const names = spawnSync('unzip', ['-Z1', zf]).stdout.toString().trim().split('\n');
+        assert.deepStrictEqual(names, ['01 Piano.wav', 'REF Full Mix.wav']);
+        assert.strictEqual(spawnSync('unzip', ['-tq', zf]).status, 0, 'the zip is valid');
+        const zo = await fetch(`${base}/api/sessions/${sid}/zip?v=1.0.0&t=${v100.tracks[0].id}&orig=1`, { headers: { Cookie: A.cookie() } }); assert.strictEqual(zo.status, 200);
+        assert.strictEqual((await A('GET', `/api/sessions/${sid}/zip?v=1.0.1&t=ffffffff`)).status, 400, 'nothing picked');
       }
-      r = await T('POST', '/api/me/tokens', { name: 'Mixer' }); const tok = r.body.token; assert.ok(/^lv_[a-f0-9]{48}$/.test(tok));
-      assert.strictEqual((await T('GET', '/api/me/tokens')).body.tokens.length, 2);
-      const L = (m, u, b, ct) => fetch(base + u, { method: m, headers: { Authorization: 'Bearer ' + tok, ...(ct ? { 'Content-Type': ct } : {}) }, body: b });
-      assert.strictEqual((await fetch(base + '/api/v1/info', { headers: { Authorization: 'Bearer lv_' + 'f'.repeat(48) } })).status, 401);
-      const info = await (await L('GET', '/api/v1/info')).json(); assert.strictEqual(info.name, 'LiveVault'); assert.strictEqual(info.api, 1);
-      const list = await (await L('GET', '/api/v1/sessions?q=goodness')).json();
-      assert.strictEqual(list.sessions.length, 1); assert.strictEqual(list.sessions[0].latest, '2.0.0'); assert.deepStrictEqual(list.sessions[0].versions, ['2.0.0', '1.0.1', '1.0.0']);
-      const ver = await (await L('GET', `/api/v1/sessions/${sid}/versions/1.0.1`)).json();
-      assert.strictEqual(ver.tracks[0].name, 'Piano'); assert.strictEqual(ver.tracks[6].role, 'reference'); assert.ok(ver.tracks[0].sizes.flac > 0); assert.ok(ver.notes === '');
-      for (const qq of ['flac', 'hi', 'lo']) { r = await L('GET', `/api/v1/files/${ver.tracks[0].file}/${qq}`, undefined); assert.strictEqual(r.status, 200, qq); assert.ok((await r.arrayBuffer()).byteLength > 100); }
-      r = await fetch(`${base}/api/v1/files/${ver.tracks[0].file}/flac`, { headers: { Authorization: 'Bearer ' + tok, Range: 'bytes=0-9' } }); assert.strictEqual(r.status, 206); assert.strictEqual((await r.arrayBuffer()).byteLength, 10);
-      const fst = JSON.parse(spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=sample_rate', '-of', 'json', path.join(data, 'd', 'mixer', ver.tracks[0].file.slice(0, 2), ver.tracks[0].file + '.flac')]).stdout).streams[0];
-      assert.strictEqual(+fst.sample_rate, 48000, 'mixer copies are 48 kHz');
-      assert.strictEqual((await L('GET', `/api/v1/files/${'a'.repeat(64)}/flac`)).status, 404);
-      const mixPath = `/api/v1/sessions/${sid}/versions/1.0.1/mixes/livewebmixer`;
-      assert.strictEqual((await L('GET', mixPath)).status, 404);
-      assert.strictEqual((await L('PUT', mixPath, JSON.stringify({ scenes: [{ name: 'Rough', mixer: {} }], current: { x: 1 } }), 'application/json')).status, 200);
-      assert.strictEqual((await L('PUT', mixPath, JSON.stringify({ scenes: [{ name: 'Rough', mixer: {} }], current: { x: 2 } }), 'application/json')).status, 200);
-      assert.deepStrictEqual((await (await L('GET', mixPath)).json()).current, { x: 2 });
-      r = await T('GET', `/api/sessions/${sid}/mixes`); assert.strictEqual(r.body.mixes.length, 1, 'one mix per person and version'); const mix = r.body.mixes[0];
-      assert.strictEqual(mix.name, "Trainee's mix"); assert.strictEqual(mix.version, '1.0.1'); assert.strictEqual(mix.lwm, true);
-      r = await L('PUT', `/api/v1/sessions/${sid}/versions/1.0.1/recordings?name=Run%201&start=12.5`, tone(500, 48000, 2, 2), 'audio/wav'); assert.strictEqual(r.status, 200);
-      const rec = await r.json(); assert.strictEqual(rec.mixName, "Trainee's mix"); assert.strictEqual(rec.start, 12.5); assert.ok(rec.duration > 1.9);
-      r = await T('GET', `/api/sessions/${sid}/recordings`); assert.strictEqual(r.body.recordings.length, 1);
-      assert.strictEqual((await T('GET', `/media/rec/${sid}/${rec.id}`)).status, 200);
-      assert.strictEqual((await T('PATCH', `/api/sessions/${sid}/recordings/${rec.id}`, { notes: 'x' })).status, 403, 'trainee cannot write review notes');
-      r = await A('PATCH', `/api/sessions/${sid}/recordings/${rec.id}`, { notes: 'Vocals sit too low in the chorus' }); assert.strictEqual(r.body.notesByName, 'Jerod');
-      assert.strictEqual((await T('GET', `/api/sessions/${sid}/recordings/${rec.id}/download`)).status, 200, 'owner can download own recording');
-      // song sections: each is its own LiveWebMixer session, cut from the recording, sharing the recording's master mix
-      r = await A('PATCH', '/api/sessions/' + sid, { sections: [{ name: 'Second', start: 0.5, end: 0.9 }, { name: 'First', start: 0.1, end: 0.4 }, { name: 'Too short', start: 0, end: 0.5 }] });
-      assert.deepStrictEqual(r.body.sections.map(x => x.name), [], 'songs under a second are dropped');
-      r = await A('PATCH', '/api/sessions/' + sid, { sections: [{ name: 'Song B', start: 0, end: 1 }] }); const secId = r.body.sections[0].id;
-      { const lst = await (await L('GET', '/api/v1/sessions?q=song%20b')).json(); assert.strictEqual(lst.sessions[0].id, `${sid}~${secId}`); assert.strictEqual(lst.sessions[0].duration, 1); }
-      const sv = await (await L('GET', `/api/v1/sessions/${sid}~${secId}/versions/1.0.1`)).json();
-      assert.strictEqual(sv.id, `${sid}~${secId}`); assert.ok(sv.name.startsWith('Song B')); assert.ok(sv.tracks[0].file.endsWith('~0~1000'));
-      r = await L('GET', `/api/v1/files/${sv.tracks[0].file}/flac`); assert.strictEqual(r.status, 200);
-      { const f = path.join(data, 'cut.flac'); fs.writeFileSync(f, Buffer.from(await r.arrayBuffer())); const dd = +spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', f]).stdout; assert.ok(dd > 0.9 && dd < 1.1, 'cut to the song: ' + dd); }
-      assert.strictEqual((await L('GET', `/api/v1/files/${'a'.repeat(64)}~0~1000/flac`)).status, 404);
-      assert.strictEqual((await L('PUT', `/api/v1/sessions/${sid}~${secId}/versions/1.0.1/mixes/livewebmixer`, JSON.stringify({ scenes: [], current: { x: 3 } }), 'application/json')).status, 200);
-      assert.deepStrictEqual((await (await L('GET', mixPath)).json()).current, { x: 3 }, 'songs share the master mix');
-      await L('PUT', `/api/v1/sessions/${sid}~${secId}/versions/1.0.1/mixes/livewebmixer`, JSON.stringify({ scenes: [{ name: 'Rough', mixer: {} }], current: { x: 2 } }), 'application/json');
-      r = await T('POST', `/api/sessions/${sid}/open`, { section: secId }); assert.strictEqual(new URLSearchParams(new URL(r.body.url).hash.slice(1)).get('vault'), `${sid}~${secId}`);
-      // mix visibility: a second trainee cannot see the first trainee's mix unless it is a reference
+
+      // bus mixes: upload a mix of a version, play it, review it
+      r = await T('PUT', `/api/sessions/${sid}/busmixes?file=Run%201.wav&name=Run%201&version=1.0.1&date=2025-12-28&note=L%2FR%20off%20the%20desk`, tone(500, 48000, 2, 2));
+      assert.strictEqual(r.status, 200, JSON.stringify(r.body)); const bm = r.body;
+      assert.strictEqual(bm.name, 'Run 1'); assert.strictEqual(bm.version, '1.0.1'); assert.strictEqual(bm.recorded, '2025-12-28'); assert.ok(bm.duration > 1.9); assert.strictEqual(bm.description, 'L/R off the desk');
+      assert.strictEqual((await T('GET', `/api/sessions/${sid}/busmixes`)).body.busmixes.length, 1);
+      assert.strictEqual((await T('GET', `/media/bus/${sid}/${bm.id}`)).status, 200);
+      assert.strictEqual((await T('GET', `/media/bus/${sid}/${bm.id}/peaks`)).status, 200);
+      assert.strictEqual((await T('PATCH', `/api/sessions/${sid}/busmixes/${bm.id}`, { notes: 'x' })).status, 403, 'trainee cannot write review notes');
+      r = await A('PATCH', `/api/sessions/${sid}/busmixes/${bm.id}`, { notes: 'Vocals sit too low in the chorus' }); assert.strictEqual(r.body.notesByName, 'Jerod');
+      r = await T('PATCH', `/api/sessions/${sid}/busmixes/${bm.id}`, { name: 'Run one' }); assert.strictEqual(r.body.name, 'Run one');
+      assert.strictEqual((await T('GET', `/api/sessions/${sid}/busmixes/${bm.id}/download`)).status, 200, 'owner can download their own bus mix');
+      // visibility: another person sees only their own unless they may see all
       await A('POST', '/api/users', { username: 'other', password: 'other1234', perms: { mix: true, licensed: true } });
       const O = client(); await O('POST', '/api/login', { username: 'other', password: 'other1234' });
-      assert.strictEqual((await O('GET', `/api/sessions/${sid}/mixes`)).body.mixes.length, 0);
-      await A('PATCH', `/api/sessions/${sid}/mixes/${mix.id}`, { reference: true });
-      assert.strictEqual((await O('GET', `/api/sessions/${sid}/mixes`)).body.mixes.length, 1);
-      // a token without the mix permission can read but not save; a disabled user's tokens stop working
+      assert.strictEqual((await O('GET', `/api/sessions/${sid}/busmixes`)).body.busmixes.length, 0);
+      assert.strictEqual((await O('DELETE', `/api/sessions/${sid}/busmixes/${bm.id}`)).status, 404);
+      const oid = (await A('GET', '/api/users')).body.users.find(x => x.username === 'other').id;
+      await A('PATCH', '/api/users/' + oid, { perms: { mix: true, licensed: true, seeMixes: true } });
+      assert.strictEqual((await O('GET', `/api/sessions/${sid}/busmixes`)).body.busmixes.length, 1);
+      r = await O('PUT', `/api/sessions/${sid}/busmixes?file=x.wav&name=Temp&version=1.0.1`, tone(300, 48000, 2)); assert.strictEqual(r.status, 200);
+      assert.strictEqual((await O('DELETE', `/api/sessions/${sid}/busmixes/${r.body.id}`)).status, 200);
       await A('PATCH', '/api/users/' + tid, { perms: { mix: false } });
-      assert.strictEqual((await L('PUT', mixPath, '{}', 'application/json')).status, 403);
+      assert.strictEqual((await T('PUT', `/api/sessions/${sid}/busmixes?file=y.wav&name=No`, tone(300, 48000, 2))).status, 403, 'needs the bus mix permission');
       await A('PATCH', '/api/users/' + tid, { disabled: true });
-      assert.strictEqual((await L('GET', '/api/v1/info')).status, 401);
 
       // watch folder: a folder of files becomes a session with version 1.0.0
       const wd = path.join(watch, 'Sunday 11-09'); fs.mkdirSync(wd);
@@ -195,13 +172,12 @@ async function untilReady(A, sid) { for (let i = 0; i < 200; i++) { const s = (a
       await sleep(1500);
       const sdir = path.join(lib, 'Goodness of God (2025-12-24)');
       assert.ok(fs.existsSync(sdir), 'session folder: ' + fs.readdirSync(lib).join(', '));
-      assert.deepStrictEqual(fs.readdirSync(sdir).filter(f => !f.startsWith('.')).sort(), ['Mixes', 'Recordings', 'v1.0.0', 'v1.0.1', 'v2.0.0']);
+      assert.deepStrictEqual(fs.readdirSync(sdir).filter(f => !f.startsWith('.')).sort(), ['Bus mixes', 'v1.0.0', 'v1.0.1', 'v2.0.0']);
       const v100 = fs.readdirSync(path.join(sdir, 'v1.0.0')).sort();
       assert.deepStrictEqual(v100, ['01 Kick.wav', '02 Keys.wav', '03 Drums 1.wav', '04 Drums 2.wav', '05 Drums 3.wav', '06 Drums 4.wav', 'REF Full Mix.wav']);
       assert.strictEqual(fs.statSync(path.join(sdir, 'v1.0.0', '03 Drums 1.wav')).ino, fs.statSync(path.join(sdir, 'v1.0.1', '03 Drums 1.wav')).ino, 'unchanged tracks are the same file');
       assert.ok(fs.existsSync(path.join(sdir, 'v1.0.1', '01 Piano.wav')));
-      assert.ok(fs.readdirSync(path.join(sdir, 'Recordings'))[0].endsWith('Run 1 (v1.0.1).wav'));
-      assert.strictEqual(JSON.parse(fs.readFileSync(path.join(sdir, 'Mixes', "Trainee's mix (v1.0.1).json"))).mix.current.x, 2);
+      assert.ok(fs.readdirSync(path.join(sdir, 'Bus mixes'))[0].endsWith('Run one (v1.0.1).wav'), fs.readdirSync(path.join(sdir, 'Bus mixes')).join());
       assert.ok(fs.existsSync(path.join(lib, 'Sunday 11-09 (' + ws.recorded + ')', 'v1.0.0')), 'watch import has a folder');
       await A('PATCH', '/api/sessions/' + sid, { name: 'Goodness of God (Bethel)' }); await sleep(1500);
       assert.ok(!fs.existsSync(sdir) && fs.existsSync(path.join(lib, 'Goodness of God (Bethel) (2025-12-24)', 'v2.0.0')), 'folder follows a rename');

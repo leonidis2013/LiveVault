@@ -7,9 +7,9 @@ ENV NODE_ENV=production \
     PORT=8080 \
     HTTPS_PORT=8443
 
-# ffmpeg converts tracks to 96 kHz / 24-bit WAV and makes the Opus previews, unzip opens multitrack zips,
+# ffmpeg converts tracks to 96 kHz / 24-bit WAV and makes the Opus previews, unzip opens multitrack zips, zip packs downloads,
 # openssl makes the self-signed certificate for the https port
-RUN apk add --no-cache ffmpeg unzip openssl tzdata
+RUN apk add --no-cache ffmpeg zip unzip openssl tzdata
 
 WORKDIR /app
 COPY package.json server.js ./
