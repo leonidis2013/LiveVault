@@ -1,6 +1,6 @@
 {
   "name": "livevault",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Multitrack library: host, organize, version and download multitrack sessions, and log bus mixes for review",
   "main": "server.js",
   "scripts": {

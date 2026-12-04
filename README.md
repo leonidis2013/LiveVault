@@ -1,17 +1,17 @@
 # LiveVault
 
-A multitrack library. Host your multitrack sessions in one place, keep every change as a version, download what you need, and log the bus mixes people make for review.
+A multitrack library. Host your multitrack sessions in one place, keep every change as a version, download what you need, and log bus mixes for review.
 
 - Runs in one Docker container, controlled entirely from a web page.
 - **One standard format:** every track is stored as 96 kHz / 24-bit WAV, the SQ-5's USB rate. Files at other rates are converted on import. The original file is kept too (you can turn that off).
 - **Stored once:** each audio file is stored by its content hash. A track that appears in ten versions takes the space of one, and uploading the same file twice costs nothing.
 - **Versions:** edits (new tracks, new audio for a track, renames, track order, reference or not) collect as unsaved changes. Saving them makes a new major.minor.patch version with a note, and the history shows what changed. Any old version can be viewed, downloaded or restored.
 - **Organizing:** band/artist, type (service, rehearsal, purchased, training pack, studio), recorded date, key, tempo, difficulty, tags, "listen for" notes and training notes. The library filters by band, type, tags and difficulty (with counts) and sorts by name, date or band.
-- **Licenses:** mark purchased sessions with who holds the license and its terms, and restrict them to people with "Licensed sessions" access or to named people.
-- **People and permissions:** every user gets their own set: add and edit, edit info, delete, download, log bus mixes, see all bus mixes, licensed sessions. Admins can do everything.
+- **Licenses:** mark purchased sessions with who holds the license and its terms.
+- **One sign-in:** LiveVault has a single account, made the first time you open it. Change its name and password under your name at the top right.
 - **Preview player:** waveforms for every track, play the whole session in the browser with mute and solo, and A/B against the reference mix.
 - **Download several tracks at once:** tick the tracks you want (or Select all) and download them as one zip, as 96 kHz WAV or as the original files. The files are named in track order (`01 Kick.wav`, `REF Full Mix.wav`).
-- **Bus mixes for review:** upload a bus mix (an L/R recording off the desk, a stem bus, a student's mix; WAV, MP3 or most other formats) to a session, linked to the version it is a mix of. It plays in the browser with an A/B against that version's reference mix at the same point, and people with edit access can leave review notes. People see their own bus mixes unless they have "See all bus mixes".
+- **Bus mixes for review:** upload a bus mix (an L/R recording off the desk, a stem bus, a student's mix; WAV, MP3 or most other formats) to a session, linked to the version it is a mix of. It plays in the browser with an A/B against that version's reference mix at the same point, with a review notes field for feedback.
 - **Import your master folder:** mount it read-only at `/import` and use Library > Import > From the master folder. LiveVault finds the songs even when the folder is not organized the same way throughout (a song is a folder with audio in it, or one whose subfolders are parts of a song such as Stems, Drums or Click), takes the band from the folder above a song, shows the plan, and imports on the server without uploading anything. Folders already imported are marked.
 - **Track tools:** tracks are sorted into instrument groups (drums, percussion, bass, guitars, keys, vocals, click & tracks) with colors, silent tracks are flagged and start as Not used; tracks that are a different length from the rest are pointed out. Rename by clicking a name, reorder by dragging, and everything else is in each track's ⋯ menu. Changes save as a new version with the number chosen for you (new or replaced audio: minor; names, order, groups: patch).
 - **Drop folders in the browser:** drag a folder of tracks, a folder of song folders, or loose files onto the library (or pick a folder). LiveVault shows what becomes a session (each folder of tracks, each song folder with its subfolders, or all one session) before uploading, then saves version 1.0.0 once the tracks have converted. Dropping a folder onto a session's track list adds everything in it.
@@ -24,7 +24,7 @@ A multitrack library. Host your multitrack sessions in one place, keep every cha
 docker compose up -d
 ```
 
-Open **https://<server IP>:9543**, accept the certificate warning once, and create the admin account. Then add everyone else under **Users**.
+Open **https://<server IP>:9543**, accept the certificate warning once, and create the account.
 
 For TrueNAS, paste `truenas-app.yaml` into Apps > Discover Apps > Custom App > Install via YAML.
 
@@ -53,8 +53,12 @@ The watch folder needs to be a folder you can drop files into from other compute
 ## Good to know
 
 - 96 kHz / 24-bit is large: about 17 MB per mono track per minute. A one-hour, 32-track service recording is about 33 GB. **Settings > Storage** shows the totals and the free space.
-- Deleting sessions and discarding uploads leaves their audio on disk until an admin presses **Clean up unused audio**.
-- There is no password recovery by email; an admin sets a new password under Users.
+- Deleting sessions and discarding uploads leaves their audio on disk until you press **Clean up unused audio** in Settings.
+- There is no password recovery. If you forget the password, stop the app, delete `users.json` from the `livevault-data` volume and start it again: LiveVault asks you to create the account again, and your sessions and audio are untouched.
+
+## Updating from 2.0
+
+2.1 has one account. The first time it starts, it keeps the first admin account (the one made at setup) and removes the others. Version history still shows who saved each version.
 
 ## Updating from 1.x
 

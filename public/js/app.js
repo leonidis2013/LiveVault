@@ -1,4 +1,4 @@
-// LiveVault UI: sign-in, library, session pages (tracks, preview player, versions, mixes, recordings), users and settings.
+// LiveVault UI: sign-in, library, session pages (tracks, preview player, versions, bus mixes), settings and account.
 const $ = s => document.querySelector(s);
 const ls = (k, v) => { try { if (v === undefined) return localStorage.getItem('lv-' + k); localStorage.setItem('lv-' + k, v); } catch {} return null; };
 function h(tag, attrs, ...kids) {
@@ -26,11 +26,8 @@ const fmtWhen = t => t ? new Date(t).toLocaleString(undefined, { month: 'short',
 
 const DIFF = { '': 'Not set', beginner: 'Beginner', intermediate: 'Intermediate', advanced: 'Advanced' };
 const KIND = { channel: 'Mixer channel', reference: 'Reference mix', off: 'Not used' };
-const PERM = { upload: ['Add and edit', 'Create sessions, upload tracks, save versions'], edit: ['Edit info', 'Session info, training notes, license, reference mixes, review notes'],
-  delete: ['Delete', 'Delete sessions and other people\'s bus mixes'], download: ['Download', 'Download the audio files'], mix: ['Log bus mixes', 'Upload bus mixes to sessions for review'],
-  seeMixes: ['See all bus mixes', 'See everyone\'s bus mixes, not only their own'], licensed: ['Licensed sessions', 'See sessions marked as license-restricted'] };
 
-const S = { st: null, user: null, sessions: [], s: null, view: null, mixes: [], recs: [], people: [], q: '', msg: '', up: '', edit: false, licOpen: false };
+const S = { st: null, user: null, sessions: [], s: null, view: null, q: '', msg: '', up: '', edit: false, licOpen: false };
 
 // =====================================================================================
 // Routing
@@ -48,7 +45,6 @@ async function render() {
   if (r.page !== 's') { player.stop(); recPlayer.stop(); main.dataset.sid = ''; }
   try {
     if (r.page === 's' && r.a) return await sessionPage(main, r.a, r.b ? decodeURIComponent(r.b) : null);
-    if (r.page === 'users') return await usersPage(main);
     if (r.page === 'settings') return await settingsPage(main);
     if (r.page === 'me') return await mePage(main);
     return await libraryPage(main);
@@ -57,8 +53,7 @@ async function render() {
 function renderNav() {
   const r = route(), nav = $('#nav'); nav.classList.remove('hide');
   fill(nav, h('button', { class: r.page === 'library' || r.page === 's' ? 'on' : '', onclick: () => go('#/') }, 'Library'),
-    S.user.admin && h('button', { class: r.page === 'users' ? 'on' : '', onclick: () => go('#/users') }, 'Users'),
-    S.user.admin && h('button', { class: r.page === 'settings' ? 'on' : '', onclick: () => go('#/settings') }, 'Settings'));
+    h('button', { class: r.page === 'settings' ? 'on' : '', onclick: () => go('#/settings') }, 'Settings'));
   const me = $('#meBtn'); me.classList.remove('hide'); me.textContent = S.user.display; me.onclick = () => go('#/me');
 }
 function status(busy) {
@@ -75,9 +70,9 @@ function loginPage() {
   const dn = h('input', { type: 'text', name: 'display', placeholder: 'Display name (shown to others)', autocomplete: 'name' });
   const pw = h('input', { type: 'password', name: 'password', id: 'lv-pass', placeholder: setup ? 'Password (8+ characters)' : 'Password', autocomplete: setup ? 'new-password' : 'current-password', autocapitalize: 'none', autocorrect: 'off', spellcheck: false, required: true });
   const show = h('button', { type: 'button', class: 'sm', onclick: () => { pw.type = pw.type === 'password' ? 'text' : 'password'; show.textContent = pw.type === 'password' ? 'Show' : 'Hide'; pw.focus(); } }, 'Show');
-  const err = h('div', { class: 'errbox hide' }), go = h('button', { type: 'submit', class: 'on grow' }, setup ? 'Create admin account' : 'Sign in');
+  const err = h('div', { class: 'errbox hide' }), go = h('button', { type: 'submit', class: 'on grow' }, setup ? 'Create the account' : 'Sign in');
   const form = h('form', { class: 'login card', method: 'post', action: '#', autocomplete: 'on' }, h('h2', {}, setup ? 'Set up LiveVault' : 'Sign in'),
-    setup && h('div', { class: 'note', style: 'margin-bottom:10px' }, 'Create the first account. It is an admin and can add everyone else under Users.'),
+    setup && h('div', { class: 'note', style: 'margin-bottom:10px' }, 'Create the LiveVault sign-in. There is one account; change its password any time under your name.'),
     un, setup && dn, h('div', { class: 'pwrow' }, pw, show), h('div', { class: 'row' }, go), h('div', { style: 'margin-top:8px' }, err));
   form.onsubmit = async e => {
     e.preventDefault(); go.disabled = true; err.classList.add('hide');
@@ -96,7 +91,6 @@ const TYPE = { service: 'Service', rehearsal: 'Rehearsal', purchased: 'Purchased
 const GROUP = { drums: 'Drums', perc: 'Percussion', bass: 'Bass', guitars: 'Guitars', keys: 'Keys', vocals: 'Vocals', tracks: 'Click & tracks', other: 'Other' };
 const GCOLOR = { drums: '#e5484d', perc: '#f76b15', bass: '#ffc53d', guitars: '#46a758', keys: '#12a594', vocals: '#4c8dff', tracks: '#8e4ec6', other: '#8b8d98' };
 const F = { band: '', type: '', tag: '', diff: '' };   // library filters
-const canAdd = () => S.user.admin || S.user.perms.upload;
 async function libraryPage(main) {
   const [j, st] = await Promise.all([api('GET', '/api/sessions'), api('GET', '/api/state')]);
   S.sessions = j.sessions; S.st = { ...S.st, ...st }; status(st.busy);
@@ -129,8 +123,8 @@ async function libraryPage(main) {
     h('div', { class: 'col' }, S.msg && h('div', { class: 'errbox' }, S.msg),
       h('div', { class: 'card' },
         h('div', { class: 'row', style: 'margin-bottom:8px' }, h('h2', { class: 'grow', style: 'margin:0' }, `Sessions · ${list.length}${list.length !== all.length ? ' of ' + all.length : ''}`), sortSel,
-          canAdd() && h('button', { class: 'sm on', onclick: importChooser }, '+ Import'), canAdd() && h('button', { class: 'sm', onclick: newSessionDialog }, 'New empty session')),
-        !all.length ? h('div', { class: 'note' }, canAdd() ? 'No sessions yet. Press Import, or drag a folder of multitracks anywhere onto this page.' : 'No sessions yet.') :
+          h('button', { class: 'sm on', onclick: importChooser }, '+ Import'), h('button', { class: 'sm', onclick: newSessionDialog }, 'New empty session')),
+        !all.length ? h('div', { class: 'note' }, 'No sessions yet. Press Import, or drag a folder of multitracks anywhere onto this page.') :
         !list.length ? h('div', { class: 'note' }, 'Nothing matches those filters.') :
         h('div', { style: 'overflow-x:auto' }, h('table', { class: 'tr lib' }, h('thead', {}, h('tr', {}, ['Session', 'Type', 'Date', 'Version', 'Tracks', 'Length', ''].map(x => h('th', {}, x)))),
           h('tbody', {}, list.map(s => h('tr', { class: 'click', onclick: () => go('#/s/' + s.id) },
@@ -139,9 +133,9 @@ async function libraryPage(main) {
             h('td', { class: 'num' }, s.recorded ? fmtDay(s.recorded) : '–'),
             h('td', { class: 'num' }, s.version ? 'v' + s.version : '–', s.draft && h('span', { class: 'chip warn', style: 'margin-left:6px', title: 'Has unsaved changes' }, 'Draft')),
             h('td', { class: 'num' }, String(s.tracks)), h('td', { class: 'num' }, fmtTime(s.duration)),
-            h('td', {}, h('div', { class: 'chips' }, s.difficulty && h('span', { class: 'chip teal' }, DIFF[s.difficulty]), s.restricted && h('span', { class: 'chip warn', title: 'License-restricted' }, 'Licensed')))))))))));
+            h('td', {}, h('div', { class: 'chips' }, s.difficulty && h('span', { class: 'chip teal' }, DIFF[s.difficulty])))))))))));
   // drop folders anywhere on the library to import them
-  if (canAdd()) {
+  {
     page.ondragover = e => { if ([...e.dataTransfer.types].includes('Files')) { e.preventDefault(); page.classList.add('dropping'); } };
     page.ondragleave = e => { if (e.target === page) page.classList.remove('dropping'); };
     page.ondrop = e => { e.preventDefault(); page.classList.remove('dropping'); droppedFiles(e.dataTransfer).then(importDialog).catch(err => { S.msg = err.message; render(); }); };
@@ -303,7 +297,6 @@ async function importProgress() {
 async function loadSession(sid) {
   S.s = await api('GET', '/api/sessions/' + sid);
   S.bus = (await api('GET', `/api/sessions/${sid}/busmixes`)).busmixes; if (S.pickSid !== sid) { S.pick = new Set(); S.pickSid = sid; }
-  if (S.s.can.edit && !S.people.length) S.people = (await api('GET', '/api/people')).people;
 }
 let pollT = 0;
 async function sessionPage(main, sid, view) {
@@ -311,7 +304,7 @@ async function sessionPage(main, sid, view) {
   const s = S.s, latest = s.versions[s.versions.length - 1];
   // What the track list shows: an older version (read-only), or the working copy (unsaved changes, else the latest version)
   const old = view && latest && view !== latest.v && s.versions.find(v => v.v === view);
-  const editable = !old && s.can.upload;
+  const editable = !old;
   const tracks = old ? old.tracks : s.draft ? s.draft.tracks : latest ? latest.tracks : [];
   S.view = old ? old.v : 'current'; main.dataset.sid = sid;
   const busy = s.draft && s.draft.tracks.filter(t => t.status === 'queued' || t.status === 'processing').length;
@@ -328,7 +321,7 @@ async function sessionPage(main, sid, view) {
         h('div', { class: 'row', style: 'margin-bottom:10px;align-items:flex-start' },
           h('div', { class: 'grow' }, h('p', { class: 'title' }, s.name), h('div', { class: 'sub' }, sub),
             (s.difficulty || s.tags.length) ? h('div', { class: 'chips', style: 'margin-top:6px' }, s.difficulty && h('span', { class: 'chip teal' }, DIFF[s.difficulty]), s.tags.map(t => h('span', { class: 'chip' }, t))) : null),
-          menuButton([s.can.delete && ['Delete session…', () => confirm(`Delete "${s.name}" with all its versions, mixes and recordings?`) && act(async () => { await api('DELETE', '/api/sessions/' + sid); S.s = null; go('#/'); }, false)]])),
+          menuButton([['Delete session…', () => confirm(`Delete "${s.name}" with all its versions, mixes and recordings?`) && act(async () => { await api('DELETE', '/api/sessions/' + sid); S.s = null; go('#/'); }, false)]])),
         tracksSection(s, tracks, editable, old, latest)),
       busCard(s), versionsCard(s, old ? old.v : latest && latest.v))));
   player.draw();
@@ -352,7 +345,7 @@ document.addEventListener('click', closeMenus); window.addEventListener('scroll'
 const field = (label, el) => h('label', { class: 'field' }, h('span', {}, label), el);
 function detailsCard(s) {
   const row = (k, v) => v ? h('div', { class: 'stat' }, h('span', { class: 'note' }, k), h('span', {}, v)) : null;
-  if (!S.edit || !s.can.edit) return h('div', { class: 'card' }, h('div', { class: 'row', style: 'margin-bottom:6px' }, h('h2', { class: 'grow', style: 'margin:0' }, 'Details'), s.can.edit && h('button', { class: 'sm', onclick: () => { S.edit = true; render(); } }, 'Edit')),
+  if (!S.edit) return h('div', { class: 'card' }, h('div', { class: 'row', style: 'margin-bottom:6px' }, h('h2', { class: 'grow', style: 'margin:0' }, 'Details'), h('button', { class: 'sm', onclick: () => { S.edit = true; render(); } }, 'Edit')),
     row('Band / artist', s.artist), row('Type', TYPE[s.source] || s.source), row('Recorded', s.recorded && fmtDay(s.recorded)), row('Key', s.key), row('Tempo', s.bpm && s.bpm + ' BPM'), row('Source', s.sourceNote), row('Difficulty', s.difficulty && DIFF[s.difficulty]),
     s.listenFor && [h('div', { class: 'note', style: 'margin-top:8px' }, 'Listen for'), h('div', { class: 'ro' }, s.listenFor)],
     s.notes && [h('div', { class: 'note', style: 'margin-top:8px' }, 'Notes'), h('div', { class: 'ro' }, s.notes)],
@@ -376,20 +369,12 @@ function detailsCard(s) {
 }
 function licenseCard(s) {
   const L = s.license;
-  if (!s.can.edit) return L.kind === 'none' && !L.restricted ? null : h('div', { class: 'card' }, h('h2', {}, 'License'),
-    h('div', { class: 'stat' }, h('span', { class: 'note' }, 'Type'), h('span', {}, L.kind === 'purchased' ? 'Purchased' : L.kind === 'other' ? 'Other' : 'None')),
-    L.holder && h('div', { class: 'stat' }, h('span', { class: 'note' }, 'Licensed to'), h('span', {}, L.holder)), L.terms && h('div', { class: 'ro', style: 'margin-top:6px' }, L.terms),
-    L.restricted && h('div', { class: 'note', style: 'margin-top:6px' }, 'Only people with access to licensed sessions can see this one.'));
   const save = license => act(async () => { S.s = { ...(await api('PATCH', '/api/sessions/' + s.id, { license })) }; }, true);
-  if (!S.licOpen && L.kind === 'none' && !L.restricted) return h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', { class: 'grow', style: 'margin:0' }, 'License'), h('button', { class: 'sm', onclick: () => { S.licOpen = true; render(); } }, 'Add')), h('div', { class: 'note', style: 'margin-top:4px' }, 'Our own recording, no license.'));
+  if (!S.licOpen && L.kind === 'none') return h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', { class: 'grow', style: 'margin:0' }, 'License'), h('button', { class: 'sm', onclick: () => { S.licOpen = true; render(); } }, 'Add')), h('div', { class: 'note', style: 'margin-top:4px' }, 'Our own recording, no license.'));
   const kind = h('select', { onchange: () => save({ kind: kind.value }) }, [['none', 'None / our own recording'], ['purchased', 'Purchased'], ['other', 'Other license']].map(([v, l]) => h('option', { value: v, selected: L.kind === v }, l)));
   const holder = h('input', { type: 'text', value: L.holder, placeholder: 'e.g. Rolling Hills Community Church' }); holder.onchange = () => save({ holder: holder.value });
   const terms = h('textarea', { placeholder: 'What the license allows' }, L.terms); terms.onchange = () => save({ terms: terms.value });
-  const restr = h('input', { type: 'checkbox', checked: L.restricted, onchange: () => save({ restricted: restr.checked }) });
-  return h('div', { class: 'card' }, h('h2', {}, 'License'), field('Type', kind), field('Licensed to', holder), field('Terms', terms),
-    h('label', { class: 'row', style: 'margin-bottom:6px' }, restr, h('span', {}, 'Restrict who can see this session')),
-    L.restricted && h('div', {}, h('div', { class: 'note', style: 'margin-bottom:4px' }, 'People with "Licensed sessions" access can always see it. Also allow:'),
-      h('div', { class: 'perms' }, S.people.map(p => h('label', {}, h('input', { type: 'checkbox', checked: L.allow.includes(p.id), onchange: e => save({ allow: e.target.checked ? [...L.allow, p.id] : L.allow.filter(x => x !== p.id) }) }), p.display)))));
+  return h('div', { class: 'card' }, h('h2', {}, 'License'), field('Type', kind), field('Licensed to', holder), field('Terms', terms));
 }
 
 // ---- tracks: one list; edits collect as unsaved changes until "Save as vX" ----
@@ -399,7 +384,7 @@ function tracksSection(s, tracks, editable, old, latest) {
   const setOrder = ids => act(async () => { S.s = await api('PATCH', `/api/sessions/${sid}/draft`, { order: ids }); });
   if (old) kids.push(h('div', { class: 'draft' }, h('div', { class: 'row' }, h('b', { class: 'grow' }, `You are looking at v${old.v}. The latest is v${latest.v}.`),
     h('button', { class: 'sm', onclick: () => go('#/s/' + sid) }, 'Back to latest'),
-    s.can.upload && h('button', { class: 'sm', title: 'Puts these tracks back as unsaved changes, so you can save them as a new version', onclick: () => act(async () => { S.s = await api('POST', `/api/sessions/${sid}/restore`, { version: old.v }); go('#/s/' + sid); }, false) }, 'Restore this version'))));
+    h('button', { class: 'sm', title: 'Puts these tracks back as unsaved changes, so you can save them as a new version', onclick: () => act(async () => { S.s = await api('POST', `/api/sessions/${sid}/restore`, { version: old.v }); go('#/s/' + sid); }, false) }, 'Restore this version'))));
   // unsaved changes bar
   if (!old && s.draft) {
     const d = s.draft, base = d.restoredFrom || d.base, baseTracks = base ? (s.versions.find(v => v.v === base) || latest || { tracks: [] }).tracks : [];
@@ -421,7 +406,7 @@ function tracksSection(s, tracks, editable, old, latest) {
   const odd = new Map(used.filter(t => Math.abs(t.duration - med) > 0.5).map(t => [t.id, t.duration - med]));
   const silent = ready.filter(t => t.silent);
   // pick several tracks and download them as one zip
-  const canPick = s.can.download && ready.length > 0, boxes = new Map(); S.pick = S.pick || new Set();
+  const canPick = ready.length > 0, boxes = new Map(); S.pick = S.pick || new Set();
   for (const id of [...S.pick]) if (!ready.some(t => t.id === id)) S.pick.delete(id);
   const pickBar = h('span', { class: 'row', style: 'gap:6px' });
   const zipUrl = orig => `/api/sessions/${sid}/zip?` + new URLSearchParams({ v: old ? old.v : s.draft ? 'current' : latest ? latest.v : 'current', t: [...S.pick].join(','), orig: orig ? '1' : '0' });
@@ -465,8 +450,8 @@ function tracksSection(s, tracks, editable, old, latest) {
       editable && [(off ? '✓ ' : ' ') + 'Not used', () => patchT(t, { kind: 'off' })],
       editable && ['-'], ...(editable ? groupItems : []), editable && ['-'],
       editable && ['Replace audio…', () => rep.click()],
-      s.can.download && t.hash && ['Download WAV (96 kHz)', () => { location.href = `/api/sessions/${sid}/files/${t.hash}`; }],
-      s.can.download && t.origHash && ['Download original file', () => { location.href = `/api/sessions/${sid}/files/${t.origHash}?orig=1`; }],
+      t.hash && ['Download WAV (96 kHz)', () => { location.href = `/api/sessions/${sid}/files/${t.hash}`; }],
+      t.origHash && ['Download original file', () => { location.href = `/api/sessions/${sid}/files/${t.origHash}?orig=1`; }],
       editable && ['-'], editable && ['Remove track', () => act(async () => { S.s = await api('DELETE', `/api/sessions/${sid}/draft/tracks/${t.id}`); }), 'danger']]);
     const box = canPick && isReady && t.hash ? h('input', { type: 'checkbox', class: 'pick', title: 'Select for download', onchange: () => { box.checked ? S.pick.add(t.id) : S.pick.delete(t.id); drawPick(); } }) : null;
     if (box) { box.checked = S.pick.has(t.id); boxes.set(t.id, box); }
@@ -573,24 +558,24 @@ function versionsCard(s, shown) {
 function busCard(s) {
   const sid = s.id, latest = s.versions[s.versions.length - 1];
   return h('div', { class: 'card' }, h('div', { class: 'row', style: 'margin-bottom:6px' }, h('h2', { class: 'grow', style: 'margin:0' }, `Bus mixes · ${S.bus.length}`),
-      s.can.bus && latest && h('button', { class: 'sm on', onclick: () => busDialog(s) }, '+ Log a bus mix')),
-    !S.bus.length ? h('div', { class: 'note' }, s.can.bus ? (latest ? 'None yet. Log a mix of this session (an L/R recording, a stem bus, a student\'s mix) to play it, compare it with the reference and leave review notes.' : 'Save a version of this session first.') : 'No bus mixes you can see yet.') :
+      latest && h('button', { class: 'sm on', onclick: () => busDialog(s) }, '+ Log a bus mix')),
+    !S.bus.length ? h('div', { class: 'note' }, latest ? 'None yet. Log a mix of this session (an L/R recording, a stem bus, a student\'s mix) to play it, compare it with the reference and leave review notes.' : 'Save a version of this session first.') :
     S.bus.map(r => {
-      const v = s.versions.find(x => x.v === r.version), ref = v && v.tracks.find(t => t.kind === 'reference'), mine = r.by === S.user.id || S.user.admin;
-      const notes = s.can.edit && h('textarea', { placeholder: 'Review notes for ' + r.byName, style: 'width:100%;min-height:60px;margin-top:6px' }, r.notes);
-      if (notes) notes.onchange = () => act(async () => { const j = await api('PATCH', `/api/sessions/${sid}/busmixes/${r.id}`, { notes: notes.value }); Object.assign(r, j); }, false);
+      const v = s.versions.find(x => x.v === r.version), ref = v && v.tracks.find(t => t.kind === 'reference');
+      const notes = h('textarea', { placeholder: 'Review notes', style: 'width:100%;min-height:60px;margin-top:6px' }, r.notes);
+      notes.onchange = () => act(async () => { const j = await api('PATCH', `/api/sessions/${sid}/busmixes/${r.id}`, { notes: notes.value }); Object.assign(r, j); }, false);
       return h('div', { class: 'item' },
         h('div', { class: 'row' }, h('b', { class: 'grow' }, r.name),
           menuButton([
-            mine && ['Rename…', () => { const n = prompt('Name', r.name); n && act(async () => { await api('PATCH', `/api/sessions/${sid}/busmixes/${r.id}`, { name: n }); await loadSession(sid); }); }],
-            mine && ['Change its note…', () => { const n = prompt('Note', r.description || ''); n != null && act(async () => { await api('PATCH', `/api/sessions/${sid}/busmixes/${r.id}`, { description: n }); await loadSession(sid); }); }],
-            (s.can.download || r.by === S.user.id) && ['Download ' + (r.ext || '').slice(1).toUpperCase(), () => { location.href = `/api/sessions/${sid}/busmixes/${r.id}/download`; }],
-            (r.by === S.user.id || s.can.delete) && ['Delete', () => confirm(`Delete the bus mix "${r.name}"?`) && act(async () => { recPlayer.stop(); await api('DELETE', `/api/sessions/${sid}/busmixes/${r.id}`); await loadSession(sid); }), 'danger']])),
-        h('div', { class: 'note' }, [r.byName, r.version && 'v' + r.version, r.recorded ? 'recorded ' + fmtDay(r.recorded) : 'logged ' + fmtWhen(r.created), fmtTime(r.duration), r.format].filter(Boolean).join(' · ')),
+            ['Rename…', () => { const n = prompt('Name', r.name); n && act(async () => { await api('PATCH', `/api/sessions/${sid}/busmixes/${r.id}`, { name: n }); await loadSession(sid); }); }],
+            ['Change its note…', () => { const n = prompt('Note', r.description || ''); n != null && act(async () => { await api('PATCH', `/api/sessions/${sid}/busmixes/${r.id}`, { description: n }); await loadSession(sid); }); }],
+            ['Download ' + (r.ext || '').slice(1).toUpperCase(), () => { location.href = `/api/sessions/${sid}/busmixes/${r.id}/download`; }],
+            ['Delete', () => confirm(`Delete the bus mix "${r.name}"?`) && act(async () => { recPlayer.stop(); await api('DELETE', `/api/sessions/${sid}/busmixes/${r.id}`); await loadSession(sid); }), 'danger']])),
+        h('div', { class: 'note' }, [r.version && 'v' + r.version, r.recorded ? 'recorded ' + fmtDay(r.recorded) : 'logged ' + fmtWhen(r.created), fmtTime(r.duration), r.format].filter(Boolean).join(' · ')),
         r.description && h('div', { class: 'ro', style: 'margin-top:4px' }, r.description),
         recPlayer.ui(sid, r, ref),
-        notes || (r.notes ? h('div', { class: 'review' }, r.notes) : null),
-        r.notesAt && h('div', { class: 'note', style: 'margin-top:4px' }, `Review by ${r.notesByName} · ${fmtWhen(r.notesAt)}`));
+        notes,
+        r.notesAt && h('div', { class: 'note', style: 'margin-top:4px' }, `Notes saved ${fmtWhen(r.notesAt)}`));
     }));
 }
 function busDialog(s) {
@@ -741,36 +726,9 @@ const recPlayer = {
 };
 
 // =====================================================================================
-// Users (admin)
-// =====================================================================================
-async function usersPage(main) {
-  if (!S.user.admin) return go('#/');
-  const j = await api('GET', '/api/users'), keys = j.perms;
-  const permBoxes = (perms, onchange) => h('div', { class: 'perms' }, keys.map(k => h('label', { title: PERM[k][1] }, h('input', { type: 'checkbox', checked: !!perms[k], onchange: e => onchange(k, e.target.checked) }), PERM[k][0])));
-  const nu = { perms: { mix: true } };
-  const un = h('input', { type: 'text', placeholder: 'User name' }), dn = h('input', { type: 'text', placeholder: 'Display name' }), pw = h('input', { type: 'password', placeholder: 'Password (8+ characters)' });
-  const nadm = h('input', { type: 'checkbox' });
-  const patch = (x, body) => act(async () => { await api('PATCH', '/api/users/' + x.id, body); if (x.id === S.user.id) S.user = (await api('GET', '/api/state')).user; });
-  fill(main, h('div', { class: 'page one' }, S.msg && h('div', { class: 'errbox' }, S.msg),
-    h('div', { class: 'card' }, h('h2', {}, 'People'),
-      h('div', { class: 'note', style: 'margin-bottom:6px' }, 'Every person gets their own permissions. Admins can do everything. Hover a permission for what it allows.'),
-      j.users.map(x => h('div', { class: 'urow' },
-        h('div', { class: 'row', style: 'margin-bottom:6px' }, h('b', {}, x.display), h('span', { class: 'note' }, x.username), x.admin && h('span', { class: 'chip acc' }, 'Admin'), x.disabled && h('span', { class: 'chip bad' }, 'Turned off'), h('span', { class: 'grow' }),
-          h('label', { class: 'row note' }, h('input', { type: 'checkbox', checked: x.admin, onchange: e => patch(x, { admin: e.target.checked }) }), 'Admin'),
-          h('button', { class: 'sm', onclick: () => { const p = prompt(`New password for ${x.display} (8+ characters)`); p && patch(x, { password: p }); } }, 'Set password'),
-          x.id !== S.user.id && h('button', { class: 'sm', onclick: () => patch(x, { disabled: !x.disabled }) }, x.disabled ? 'Turn on' : 'Turn off'),
-          x.id !== S.user.id && h('button', { class: 'sm danger', onclick: () => confirm(`Remove ${x.display}? Their mixes and recordings stay.`) && act(async () => { await api('DELETE', '/api/users/' + x.id); }) }, 'Remove')),
-        x.admin ? h('div', { class: 'note' }, 'Admins have every permission.') : permBoxes(x.perms, (k, v) => patch(x, { perms: { ...x.perms, [k]: v } }))))),
-    h('div', { class: 'card' }, h('h2', {}, 'Add a person'), h('div', { class: 'row', style: 'margin-bottom:8px' }, un, dn, pw, h('label', { class: 'row note' }, nadm, 'Admin')),
-      permBoxes(nu.perms, (k, v) => { nu.perms[k] = v; }),
-      h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'on', onclick: () => act(async () => { await api('POST', '/api/users', { username: un.value, display: dn.value, password: pw.value, admin: nadm.checked, perms: nu.perms }); }) }, 'Add')))));
-}
-
-// =====================================================================================
-// Settings (admin)
+// Settings
 // =====================================================================================
 async function settingsPage(main) {
-  if (!S.user.admin) return go('#/');
   const j = await api('GET', '/api/settings'), st = await api('GET', '/api/storage'), c = j.settings;
   const keep = h('input', { type: 'checkbox', checked: c.keepOriginals });
   const ws = h('select', {}, Object.entries(TYPE).map(([v, l]) => h('option', { value: v, selected: c.watchSource === v }, l)));

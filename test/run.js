@@ -1,5 +1,5 @@
 // Smoke test: start the server on a temp folder and exercise the API end to end
-// (sign-in, permissions, uploads and 96 kHz conversion, versions, licenses, zip downloads, bus mixes, watch folder, library folders, imports).
+// (sign-in with one account, uploads and 96 kHz conversion, versions, licenses, zip downloads, bus mixes, watch folder, library folders, imports).
 'use strict';
 const { spawn, spawnSync } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path'), assert = require('assert');
@@ -32,7 +32,7 @@ async function untilReady(A, sid) { for (let i = 0; i < 200; i++) { const s = (a
   const srv = spawn(process.execPath, [path.join(root, 'server.js')], { env: { ...process.env, DATA_DIR: path.join(data, 'd'), LIBRARY_DIR: lib, IMPORT_DIR: imp, WATCH_DIR: watch, WATCH_SCAN_MS: '300', PORT: port, HTTPS_PORT: '0' }, stdio: 'inherit' });
   try {
     for (let i = 0; i < 50; i++) { try { await fetch(base + '/api/state'); break; } catch { await sleep(100); } }
-    const A = client(), T = client(), anon = client();
+    const A = client(), T = client(), anon = client();   // T: a second browser that signs in to the same account
     let r = await A('GET', '/api/state'); assert.strictEqual(r.body.needsSetup, true); assert.strictEqual(r.body.watch, true);
     for (let i = 0; i < 30 && fs.existsSync(path.join(data, 'd', 'recordings')); i++) await sleep(100);
     for (const d of ['mixer', 'mixes', 'recordings']) assert.ok(!fs.existsSync(path.join(data, 'd', d)), 'old ' + d + ' folder removed');
@@ -42,22 +42,18 @@ async function untilReady(A, sid) { for (let i = 0; i < 200; i++) { const s = (a
     assert.strictEqual((await anon('GET', '/api/sessions')).status, 401);
     assert.strictEqual((await fetch(base + '/api/setup', { method: 'POST', body: '{}' })).status, 403, 'CSRF header required');
     r = await A('POST', '/api/setup', { username: 'jerod', password: 'short' }); assert.strictEqual(r.status, 400);
-    r = await A('POST', '/api/setup', { username: 'jerod', password: 'longenough1', display: 'Jerod' }); assert.strictEqual(r.status, 200); assert.ok(r.body.user.admin);
+    r = await A('POST', '/api/setup', { username: 'jerod', password: 'longenough1', display: 'Jerod' }); assert.strictEqual(r.status, 200); assert.strictEqual(r.body.user.username, 'jerod');
     assert.strictEqual((await anon('POST', '/api/setup', { username: 'x', password: 'longenough1' })).status, 400);
-    r = await A('POST', '/api/users', { username: 'trainee', password: 'trainee123', display: 'Trainee', perms: { mix: true } }); assert.strictEqual(r.status, 200);
-    const tid = r.body.user.id;
-    assert.strictEqual((await T('POST', '/api/login', { username: 'trainee', password: 'nope' })).status, 401);
-    assert.strictEqual((await T('POST', '/api/login', { username: 'trainee', password: 'trainee123' })).status, 200);
-    assert.strictEqual((await T('POST', '/api/sessions', { name: 'x' })).status, 403, 'trainee cannot add sessions');
-    assert.strictEqual((await T('GET', '/api/users')).status, 403);
+    assert.strictEqual((await T('POST', '/api/login', { username: 'jerod', password: 'nope' })).status, 401);
+    assert.strictEqual((await T('POST', '/api/login', { username: 'jerod', password: 'longenough1' })).status, 200);
+    assert.strictEqual((await A('GET', '/api/users')).status, 404, 'no user management');
+    assert.strictEqual((await A('POST', '/api/users', { username: 'x', password: 'longenough1' })).status, 404);
 
     r = await A('POST', '/api/sessions', { name: 'Goodness of God', source: 'purchased' }); const sid = r.body.id; assert.ok(sid);
-    r = await A('PATCH', '/api/sessions/' + sid, { bpm: 63, key: 'Ab', tags: ['Worship', 'worship', 'vocal-heavy'], difficulty: 'beginner', license: { kind: 'purchased', holder: 'RHCC', restricted: true } });
-    assert.deepStrictEqual(r.body.tags, ['worship', 'vocal-heavy']); assert.strictEqual(r.body.license.restricted, true);
-    assert.strictEqual((await T('GET', '/api/sessions')).body.sessions.length, 0, 'restricted session is hidden');
-    assert.strictEqual((await T('GET', '/api/sessions/' + sid)).status, 404);
-    await A('PATCH', '/api/sessions/' + sid, { license: { allow: [tid] } });
-    assert.strictEqual((await T('GET', '/api/sessions')).body.sessions.length, 1, 'allowed user sees it');
+    r = await A('PATCH', '/api/sessions/' + sid, { bpm: 63, key: 'Ab', tags: ['Worship', 'worship', 'vocal-heavy'], difficulty: 'beginner', license: { kind: 'purchased', holder: 'RHCC', terms: 'Church use' } });
+    assert.deepStrictEqual(r.body.tags, ['worship', 'vocal-heavy']); assert.deepStrictEqual(r.body.license, { kind: 'purchased', holder: 'RHCC', terms: 'Church use' });
+    assert.strictEqual((await T('GET', '/api/sessions')).body.sessions.length, 1, 'the other browser sees it');
+    assert.strictEqual((await anon('GET', '/api/sessions/' + sid)).status, 401);
     assert.strictEqual((await A('PUT', `/api/sessions/${sid}/upload?name=notes.txt`, Buffer.from('x'))).status, 400);
 
     if (hasFfmpeg) {
@@ -115,13 +111,13 @@ async function untilReady(A, sid) { for (let i = 0; i < 200; i++) { const s = (a
       r = await fetch(`${base}/media/peaks/${h}?s=${sid}`, { headers: { Cookie: '' } }); assert.strictEqual(r.status, 401);
       r = await T('GET', `/media/peaks/${h}?s=${sid}`); assert.strictEqual(r.body.p.length, 1000);
       assert.strictEqual((await T('GET', `/media/preview/${h}?s=${sid}`)).status, 200);
-      assert.strictEqual((await T('GET', `/api/sessions/${sid}/files/${h}`)).status, 403, 'trainee cannot download');
+      assert.strictEqual((await anon('GET', `/api/sessions/${sid}/files/${h}`)).status, 401);
       assert.strictEqual((await A('GET', `/api/sessions/${sid}/files/${h}`)).status, 200);
       assert.strictEqual((await A('GET', `/api/sessions/${sid}/files/${ts[0].origHash}?orig=1`)).status, 200);
 
       // several tracks in one zip
       { const vv = (await A('GET', '/api/sessions/' + sid)).body.versions, v101 = vv.find(x => x.v === '1.0.1'), v100 = vv.find(x => x.v === '1.0.0');
-        assert.strictEqual((await T('GET', `/api/sessions/${sid}/zip?v=1.0.1`)).status, 403, 'trainee cannot download');
+        assert.strictEqual((await anon('GET', `/api/sessions/${sid}/zip?v=1.0.1`)).status, 401);
         const z = await fetch(`${base}/api/sessions/${sid}/zip?v=1.0.1&t=${v101.tracks[0].id},${v101.tracks[6].id}`, { headers: { Cookie: A.cookie() } });
         assert.strictEqual(z.status, 200); assert.strictEqual(z.headers.get('content-type'), 'application/zip');
         const zf = path.join(data, 'pick.zip'); fs.writeFileSync(zf, Buffer.from(await z.arrayBuffer()));
@@ -139,23 +135,14 @@ async function untilReady(A, sid) { for (let i = 0; i < 200; i++) { const s = (a
       assert.strictEqual((await T('GET', `/api/sessions/${sid}/busmixes`)).body.busmixes.length, 1);
       assert.strictEqual((await T('GET', `/media/bus/${sid}/${bm.id}`)).status, 200);
       assert.strictEqual((await T('GET', `/media/bus/${sid}/${bm.id}/peaks`)).status, 200);
-      assert.strictEqual((await T('PATCH', `/api/sessions/${sid}/busmixes/${bm.id}`, { notes: 'x' })).status, 403, 'trainee cannot write review notes');
-      r = await A('PATCH', `/api/sessions/${sid}/busmixes/${bm.id}`, { notes: 'Vocals sit too low in the chorus' }); assert.strictEqual(r.body.notesByName, 'Jerod');
+      assert.strictEqual((await anon('PATCH', `/api/sessions/${sid}/busmixes/${bm.id}`, { notes: 'x' })).status, 401);
+      r = await A('PATCH', `/api/sessions/${sid}/busmixes/${bm.id}`, { notes: 'Vocals sit too low in the chorus' }); assert.strictEqual(r.body.notes, 'Vocals sit too low in the chorus');
       r = await T('PATCH', `/api/sessions/${sid}/busmixes/${bm.id}`, { name: 'Run one' }); assert.strictEqual(r.body.name, 'Run one');
-      assert.strictEqual((await T('GET', `/api/sessions/${sid}/busmixes/${bm.id}/download`)).status, 200, 'owner can download their own bus mix');
-      // visibility: another person sees only their own unless they may see all
-      await A('POST', '/api/users', { username: 'other', password: 'other1234', perms: { mix: true, licensed: true } });
-      const O = client(); await O('POST', '/api/login', { username: 'other', password: 'other1234' });
-      assert.strictEqual((await O('GET', `/api/sessions/${sid}/busmixes`)).body.busmixes.length, 0);
-      assert.strictEqual((await O('DELETE', `/api/sessions/${sid}/busmixes/${bm.id}`)).status, 404);
-      const oid = (await A('GET', '/api/users')).body.users.find(x => x.username === 'other').id;
-      await A('PATCH', '/api/users/' + oid, { perms: { mix: true, licensed: true, seeMixes: true } });
-      assert.strictEqual((await O('GET', `/api/sessions/${sid}/busmixes`)).body.busmixes.length, 1);
-      r = await O('PUT', `/api/sessions/${sid}/busmixes?file=x.wav&name=Temp&version=1.0.1`, tone(300, 48000, 2)); assert.strictEqual(r.status, 200);
-      assert.strictEqual((await O('DELETE', `/api/sessions/${sid}/busmixes/${r.body.id}`)).status, 200);
-      await A('PATCH', '/api/users/' + tid, { perms: { mix: false } });
-      assert.strictEqual((await T('PUT', `/api/sessions/${sid}/busmixes?file=y.wav&name=No`, tone(300, 48000, 2))).status, 403, 'needs the bus mix permission');
-      await A('PATCH', '/api/users/' + tid, { disabled: true });
+      assert.strictEqual((await T('GET', `/api/sessions/${sid}/busmixes/${bm.id}/download`)).status, 200);
+      r = await A('PUT', `/api/sessions/${sid}/busmixes?file=x.wav&name=Temp&version=1.0.1`, tone(300, 48000, 2)); assert.strictEqual(r.status, 200);
+      assert.strictEqual((await A('DELETE', `/api/sessions/${sid}/busmixes/${r.body.id}`)).status, 200);
+      assert.strictEqual((await A('GET', `/api/sessions/${sid}/busmixes`)).body.busmixes.length, 1);
+      assert.strictEqual((await T('POST', '/api/logout')).status, 200);
 
       // watch folder: a folder of files becomes a session with version 1.0.0
       const wd = path.join(watch, 'Sunday 11-09'); fs.mkdirSync(wd);
@@ -206,10 +193,25 @@ async function untilReady(A, sid) { for (let i = 0; i < 200; i++) { const s = (a
       assert.strictEqual((await A('GET', `/api/sessions/${sid}/files/${h}`)).status, 200, 'cleanup keeps audio that versions use');
     } else console.log('ffmpeg not installed here: skipped the audio tests');
 
-    assert.strictEqual((await T('DELETE', '/api/sessions/' + sid)).status, hasFfmpeg ? 401 : 403, hasFfmpeg ? 'disabled user is signed out' : 'trainee cannot delete');
+    assert.strictEqual((await anon('DELETE', '/api/sessions/' + sid)).status, 401);
     r = await A('DELETE', '/api/sessions/' + sid); assert.strictEqual(r.status, 200);
     await sleep(1200); assert.ok(!fs.readdirSync(lib).some(f => f.startsWith('Goodness')), 'deleting a session removes its folder');
     assert.strictEqual((await A('GET', '/api/sessions/' + sid)).status, 404);
+
+    // 2.1: an older install with several people keeps only the first admin
+    { const d2 = path.join(data, 'd2'), p2 = port + 1, crypto = require('crypto'); fs.mkdirSync(d2);
+      const mk = (id, username, display, pw, extra) => { const salt = 'ab' + id; return { id, username, display, salt, hash: crypto.scryptSync(pw, salt, 64).toString('hex'), created: 1, ...extra }; };
+      fs.writeFileSync(path.join(d2, 'users.json'), JSON.stringify({ users: [mk('a1a1a1a1', 'sam', 'Sam', 'sampass123', { admin: false, perms: { mix: true } }), mk('b2b2b2b2', 'boss', 'Boss', 'bosspass123', { admin: true, perms: {} })] }));
+      const s2 = spawn(process.execPath, [path.join(root, 'server.js')], { env: { ...process.env, DATA_DIR: d2, PORT: p2, HTTPS_PORT: '0', LIBRARY_DIR: path.join(d2, 'no-lib'), WATCH_DIR: path.join(d2, 'no-watch'), IMPORT_DIR: path.join(d2, 'no-import') }, stdio: 'inherit' });
+      try {
+        const b2 = 'http://127.0.0.1:' + p2, post = (u, b) => fetch(b2 + u, { method: 'POST', headers: { 'x-livevault': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(b) });
+        for (let i = 0; i < 50; i++) { try { await fetch(b2 + '/api/state'); break; } catch { await sleep(100); } }
+        assert.strictEqual((await post('/api/login', { username: 'sam', password: 'sampass123' })).status, 401, 'other accounts are removed');
+        const lr = await post('/api/login', { username: 'boss', password: 'bosspass123' }); assert.strictEqual(lr.status, 200);
+        assert.deepStrictEqual(Object.keys((await lr.json()).user).sort(), ['created', 'display', 'id', 'username']);
+        const uj = JSON.parse(fs.readFileSync(path.join(d2, 'users.json'), 'utf8')); assert.strictEqual(uj.users.length, 1); assert.deepStrictEqual(uj.former, { a1a1a1a1: 'Sam' });
+      } finally { s2.kill(); }
+    }
     console.log('ok');
   } finally { srv.kill(); fs.rmSync(data, { recursive: true, force: true }); }
 })().catch(e => { console.error(e); process.exit(1); });

@@ -56,7 +56,6 @@ function moveTreeSync(from, to) {
 }
 for (const d of Object.values(D)) fs.mkdirSync(d, { recursive: true });
 const AUDIO_EXT = new Set(['.wav', '.wave', '.bwf', '.aif', '.aiff', '.flac', '.mp3', '.m4a', '.aac', '.ogg', '.opus', '.wma', '.caf']);
-const PERMS = ['upload', 'edit', 'delete', 'download', 'mix', 'seeMixes', 'licensed'];
 const SOURCES = ['service', 'rehearsal', 'purchased', 'training', 'studio', 'other'];   // shown as "Type"
 const OLD_SOURCE = { sq5: 'service', daw: 'studio' };
 // Instrument groups, guessed from track names (first match wins, so "Bass Drum" is drums and "Lead Gtr" is guitars).
@@ -138,20 +137,31 @@ settings.watchSource = OLD_SOURCE[settings.watchSource] || settings.watchSource;
 
 // ---------- users and logins ----------
 const USERS_F = path.join(DATA, 'users.json'), LOGINS_F = path.join(DATA, 'logins.json');
-let users = (JSON.parse(fs.existsSync(USERS_F) ? fs.readFileSync(USERS_F, 'utf8') : '{"users":[]}')).users;
+const usersJson = JSON.parse(fs.existsSync(USERS_F) ? fs.readFileSync(USERS_F, 'utf8') : '{"users":[]}');
+let users = usersJson.users;
+// names of people who used to have accounts, so sessions and bus mixes still say who made them
+const former = usersJson.former || {};
 let logins = JSON.parse(fs.existsSync(LOGINS_F) ? fs.readFileSync(LOGINS_F, 'utf8') : '{}');
 let saveChain = Promise.resolve();
 const persist = (f, v) => { saveChain = saveChain.then(() => writeJson(f, v)).catch(e => console.error('save', f, e.message)); return saveChain; };
-const saveUsers = () => persist(USERS_F, { users });
+const saveUsers = () => persist(USERS_F, { users, former });
 const saveLogins = () => persist(LOGINS_F, logins);
 const hashPw = (pw, salt) => crypto.scryptSync(String(pw), salt, 64).toString('hex');
 const checkPw = (u, pw) => { const a = Buffer.from(hashPw(pw, u.salt), 'hex'), b = Buffer.from(u.hash, 'hex'); return a.length === b.length && crypto.timingSafeEqual(a, b); };
 const setPw = (u, pw) => { u.salt = id(16); u.hash = hashPw(pw, u.salt); };
 const pwProblem = pw => typeof pw !== 'string' || pw.length < 8 ? 'Passwords need at least 8 characters' : '';
-const normPerms = p => Object.fromEntries(PERMS.map(k => [k, !!(p && p[k])]));
-const can = (u, p) => !!u && (u.admin || !!(u.perms && u.perms[p]));
-const pubUser = u => ({ id: u.id, username: u.username, display: u.display, admin: !!u.admin, perms: normPerms(u.perms), disabled: !!u.disabled, created: u.created });
-const userName = uid => uid === 'watch' ? 'Watch folder' : (users.find(u => u.id === uid) || {}).display || 'Removed user';
+const pubUser = u => ({ id: u.id, username: u.username, display: u.display, created: u.created });
+const userName = uid => uid === 'watch' ? 'Watch folder' : (users.find(u => u.id === uid) || {}).display || former[uid] || 'Removed user';
+// LiveVault has one account. From 2.1 on, the first admin (the account made at setup) is kept and any others are removed.
+if (users.length > 1 || users.some(u => u.perms || u.admin !== undefined || u.disabled !== undefined)) {
+  const keep = users.find(u => u.admin && !u.disabled) || users.find(u => !u.disabled) || users[0];
+  for (const u of users) if (u !== keep) former[u.id] = u.display;
+  users = keep ? [{ id: keep.id, username: keep.username, display: keep.display, salt: keep.salt, hash: keep.hash, created: keep.created }] : [];
+  for (const [k, l] of Object.entries(logins)) if (!keep || l.uid !== keep.id) delete logins[k];
+  fs.writeFileSync(USERS_F, JSON.stringify({ users, former }, null, 1)); fs.writeFileSync(LOGINS_F, JSON.stringify(logins));
+  const n = Object.keys(former).length;
+  console.log(`one account: kept "${keep ? keep.username : ''}"${n ? `, removed ${n} other${n === 1 ? '' : 's'}` : ''}`);
+}
 // prune expired logins once an hour
 setInterval(() => {
   let a = false;
@@ -163,7 +173,7 @@ function cookies(req) { const o = {}; for (const p of (req.headers.cookie || '')
 function currentUser(req) {
   const t = cookies(req).lv_session; if (!t) return null;
   const l = logins[sha(t)]; if (!l || l.expires < now()) return null;
-  const u = users.find(u => u.id === l.uid); return u && !u.disabled ? u : null;
+  return users.find(u => u.id === l.uid) || null;
 }
 function startLogin(req, res, u) {
   const t = id(32); logins[sha(t)] = { uid: u.id, created: now(), expires: now() + LOGIN_DAYS * 864e5 }; saveLogins();
@@ -197,7 +207,7 @@ function withSession(sid, fn) {
   next.finally(() => { if (sesLocks.get(sid) === next) sesLocks.delete(sid); }).catch(() => {});
   return next;
 }
-const visible = (u, s) => !!u && !!s && (u.admin || !s.license.restricted || can(u, 'licensed') || (s.license.allow || []).includes(u.id));
+const visible = (u, s) => !!u && !!s;
 function getVisible(u, sid) { const s = okId(sid) && sessions.get(sid); if (!s || !visible(u, s)) throw httpErr(404, 'Session not found'); return s; }
 const latest = s => s.versions[s.versions.length - 1] || null;
 const findVersion = (s, v) => v === 'draft' ? (s.draft ? { v: 'draft', tracks: s.draft.tracks } : null) : s.versions.find(x => x.v === v) || null;
@@ -205,12 +215,12 @@ const trackDur = ts => Math.max(0, ...ts.map(t => t.duration || 0));
 function summary(s) {
   const l = latest(s), ts = l ? l.tracks : (s.draft ? s.draft.tracks : []);
   return { id: s.id, name: s.name, artist: s.artist, source: s.source, tags: s.tags, difficulty: s.difficulty, bpm: s.bpm, key: s.key, recorded: s.recorded || '', version: l ? l.v : null,
-    tracks: ts.filter(t => t.kind !== 'off').length, duration: trackDur(ts), restricted: !!s.license.restricted, draft: !!s.draft, created: s.created, updated: s.updated,
+    tracks: ts.filter(t => t.kind !== 'off').length, duration: trackDur(ts), draft: !!s.draft, created: s.created, updated: s.updated,
   };
 }
 function newSession(b, uid) {
   return { id: id(4), name: str(b.name, 100) || 'New session', artist: str(b.artist, 100), source: SOURCES.includes(b.source) ? b.source : 'other', sourceNote: '', bpm: '', key: '',
-    recorded: okDate(b.recorded) ? b.recorded : '', recordedAuto: !okDate(b.recorded), tags: [], difficulty: '', notes: '', listenFor: '', license: { kind: 'none', holder: '', terms: '', restricted: false, allow: [] },
+    recorded: okDate(b.recorded) ? b.recorded : '', recordedAuto: !okDate(b.recorded), tags: [], difficulty: '', notes: '', listenFor: '', license: { kind: 'none', holder: '', terms: '' },
     created: now(), createdBy: uid, updated: now(), versions: [], draft: null };
 }
 function applyMeta(s, b) {
@@ -228,8 +238,6 @@ function applyMeta(s, b) {
     if (['none', 'purchased', 'other'].includes(L.kind)) o.kind = L.kind;
     if (typeof L.holder === 'string') o.holder = str(L.holder, 200);
     if (typeof L.terms === 'string') o.terms = L.terms.slice(0, 4000);
-    if (typeof L.restricted === 'boolean') o.restricted = L.restricted;
-    if (Array.isArray(L.allow)) o.allow = L.allow.filter(x => users.some(u => u.id === x));
   }
 }
 const cleanTrack = t => ({ id: t.id, name: t.name, kind: t.kind, group: t.group || groupOf(t.name), groupSet: !!t.groupSet, silent: !!t.silent, hash: t.hash, origHash: t.origHash || null, origExt: t.origExt || null, channels: t.channels, duration: t.duration, srcRate: t.srcRate, srcFormat: t.srcFormat, srcName: t.srcName });
@@ -449,8 +457,7 @@ function sessionOut(u, s) {
   const ids = new Set([s.createdBy, ...s.versions.map(v => v.by), s.draft && s.draft.by].filter(Boolean));
   o.names = Object.fromEntries([...ids].map(x => [x, userName(x)]));
   o.mixCount = 0;
-  o.can = { upload: can(u, 'upload'), edit: can(u, 'edit'), delete: can(u, 'delete'), download: can(u, 'download'), bus: can(u, 'mix') };
-  if (!can(u, 'edit') && !u.admin) o.license = { kind: s.license.kind, holder: s.license.holder, terms: s.license.terms, restricted: s.license.restricted, allow: [] };
+  o.license = { kind: s.license.kind, holder: s.license.holder, terms: s.license.terms };
   return o;
 }
 const sessionHas = (s, h) => s.versions.some(v => v.tracks.some(t => t.hash === h || t.origHash === h)) || (s.draft && s.draft.tracks.some(t => t.hash === h || t.origHash === h));
@@ -573,7 +580,6 @@ async function runImport(u, rootRel, mode, picks, type, save) {
 
 // ---------- bus mixes: mixes people log against a session (L/R or any bus, as WAV, MP3…), kept for review ----------
 const busDir = sid => path.join(D.bus, sid);
-const busVisible = (u, x) => u.admin || can(u, 'seeMixes') || x.by === u.id;
 async function listBus(sid) {
   const out = [];
   for (const f of await fsp.readdir(busDir(sid)).catch(() => [])) { if (!/^[a-f0-9]+\.json$/.test(f)) continue; const r = await readJson(path.join(busDir(sid), f), null); if (r) out.push(r); }
@@ -743,7 +749,7 @@ async function handle(req, res) {
     const b = await readBody(req), un = str(b.username, 40).toLowerCase();
     if (!/^[a-z0-9._-]{2,40}$/.test(un)) return send(res, 400, { error: 'User names use letters, numbers, dots, dashes or underscores' });
     const pp = pwProblem(b.password); if (pp) return send(res, 400, { error: pp });
-    const nu = { id: id(4), username: un, display: str(b.display, 60) || un, admin: true, perms: normPerms(Object.fromEntries(PERMS.map(k => [k, true]))), disabled: false, created: now() };
+    const nu = { id: id(4), username: un, display: str(b.display, 60) || un, created: now() };
     setPw(nu, b.password); users.push(nu); await saveUsers();
     return send(res, 200, { user: pubUser(nu) }, { 'Set-Cookie': startLogin(req, res, nu) });
   }
@@ -751,7 +757,7 @@ async function handle(req, res) {
     const ip = req.socket.remoteAddress || '';
     if (tooManyFails(ip)) return send(res, 429, { error: 'Too many failed sign-ins. Wait 10 minutes and try again.' });
     const b = await readBody(req), lu = users.find(x => x.username === str(b.username, 40).toLowerCase());
-    if (!lu || lu.disabled || !checkPw(lu, b.password || '')) { noteFail(ip); return send(res, 401, { error: 'Wrong user name or password' }); }
+    if (!lu || !checkPw(lu, b.password || '')) { noteFail(ip); return send(res, 401, { error: 'Wrong user name or password' }); }
     fails.delete(ip);
     return send(res, 200, { user: pubUser(lu) }, { 'Set-Cookie': startLogin(req, res, lu) });
   }
@@ -764,7 +770,7 @@ async function handle(req, res) {
   // ---- previews and waveforms (?s=<session id> proves the track belongs to a session you can see) ----
   if (isMedia && seg[1] === 'bus') {
     const s = getVisible(u, seg[2]), r = okId(seg[3]) && await readJson(path.join(busDir(s.id), seg[3] + '.json'), null);
-    if (!r || !busVisible(u, r)) return send(res, 404, 'Not found');
+    if (!r) return send(res, 404, 'Not found');
     if (seg[4] === 'peaks') return serveFile(req, res, path.join(busDir(s.id), r.id + '.peaks.json'), 'application/json');
     return serveFile(req, res, path.join(busDir(s.id), r.id + '.opus'), 'audio/ogg');
   }
@@ -783,42 +789,10 @@ async function handle(req, res) {
     if (b.password !== undefined) { if (!checkPw(u, b.oldPassword || '')) return send(res, 400, { error: 'Your current password is not right' }); const pp = pwProblem(b.password); if (pp) return send(res, 400, { error: pp }); setPw(u, b.password); }
     await saveUsers(); return send(res, 200, { user: pubUser(u) });
   }
-  if (seg[1] === 'people' && m === 'GET') return send(res, 200, { people: users.filter(x => !x.disabled).map(x => ({ id: x.id, display: x.display })) });
 
-  // ---- users (admin) ----
-  if (seg[1] === 'users') {
-    if (!u.admin) return send(res, 403, { error: 'Only admins can manage users' });
-    if (seg.length === 2 && m === 'GET') return send(res, 200, { users: users.map(pubUser), perms: PERMS });
-    if (seg.length === 2 && m === 'POST') {
-      const b = await readBody(req), un = str(b.username, 40).toLowerCase();
-      if (!/^[a-z0-9._-]{2,40}$/.test(un)) return send(res, 400, { error: 'User names use letters, numbers, dots, dashes or underscores' });
-      if (users.some(x => x.username === un)) return send(res, 400, { error: 'That user name is taken' });
-      const pp = pwProblem(b.password); if (pp) return send(res, 400, { error: pp });
-      const nu = { id: id(4), username: un, display: str(b.display, 60) || un, admin: !!b.admin, perms: normPerms(b.perms), disabled: false, created: now() };
-      setPw(nu, b.password); users.push(nu); await saveUsers(); return send(res, 200, { user: pubUser(nu) });
-    }
-    const x = users.find(x => x.id === seg[2]); if (!x) return send(res, 404, { error: 'User not found' });
-    const admins = users.filter(y => y.admin && !y.disabled);
-    if (m === 'PATCH') {
-      const b = await readBody(req);
-      if (typeof b.display === 'string' && b.display.trim()) x.display = str(b.display, 60);
-      if (b.perms) x.perms = normPerms(b.perms);
-      if (typeof b.admin === 'boolean') { if (!b.admin && x.admin && admins.length === 1) return send(res, 400, { error: 'LiveVault needs at least one admin' }); x.admin = b.admin; }
-      if (typeof b.disabled === 'boolean') { if (b.disabled && x.admin && admins.length === 1) return send(res, 400, { error: 'You cannot turn off the last admin' }); x.disabled = b.disabled; }
-      if (b.password) { const pp = pwProblem(b.password); if (pp) return send(res, 400, { error: pp }); setPw(x, b.password); for (const [k, l] of Object.entries(logins)) if (l.uid === x.id && x.id !== u.id) delete logins[k]; saveLogins(); }
-      if (x.disabled) { for (const [k, l] of Object.entries(logins)) if (l.uid === x.id) delete logins[k]; saveLogins(); }
-      await saveUsers(); return send(res, 200, { user: pubUser(x) });
-    }
-    if (m === 'DELETE') {
-      if (x.admin && admins.length === 1) return send(res, 400, { error: 'You cannot remove the last admin' });
-      users = users.filter(y => y !== x); for (const [k, l] of Object.entries(logins)) if (l.uid === x.id) delete logins[k];
-      saveLogins(); await saveUsers(); return send(res, 200, { ok: true });
-    }
-  }
 
   // ---- import from the master folder on the server ----
   if (seg[1] === 'import') {
-    if (!can(u, 'upload')) return send(res, 403, { error: 'You do not have permission to add sessions' });
     if (seg[2] === 'status' && m === 'GET') return send(res, 200, { on: importOn(), busy: running + queue.length, job: importJob && { ...importJob, stop: undefined } });
     if (!importOn()) return send(res, 400, { error: 'No import folder is mounted. Add your master folder to the YAML as /import (see Settings).' });
     if (seg[2] === 'browse' && m === 'GET') {
@@ -843,9 +817,8 @@ async function handle(req, res) {
     return send(res, 404, { error: 'Not found' });
   }
 
-  // ---- settings and storage (admin) ----
+  // ---- settings and storage ----
   if (seg[1] === 'settings') {
-    if (!u.admin) return send(res, 403, { error: 'Only admins can change settings' });
     if (m === 'GET') return send(res, 200, { settings, watch: watchOn(), watchDir: WATCH, import: importOn(), sources: SOURCES });
     if (m === 'PUT') {
       const b = await readBody(req);
@@ -854,7 +827,6 @@ async function handle(req, res) {
     }
   }
   if (seg[1] === 'storage') {
-    if (!u.admin) return send(res, 403, { error: 'Only admins can see storage' });
     if (m === 'GET') {
       const fsInfo = await fsp.statfs(DATA).catch(() => null);
       return send(res, 200, { audio: await dirSize(D.blobs), originals: await dirSize(D.orig), previews: await dirSize(D.prev), busmixes: await dirSize(D.bus),
@@ -869,26 +841,23 @@ async function handle(req, res) {
   if (seg[1] === 'sessions') {
     if (seg.length === 2 && m === 'GET') return send(res, 200, { sessions: [...sessions.values()].filter(s => visible(u, s)).map(summary).sort((a, b) => natural(a.name, b.name)) });
     if (seg.length === 2 && m === 'POST') {
-      if (!can(u, 'upload')) return send(res, 403, { error: 'You do not have permission to add sessions' });
       const s = newSession(await readBody(req), u.id); s.draft = { base: null, by: u.id, started: now(), tracks: [] };
       await writeJson(path.join(D.sessions, s.id + '.json'), s); sessions.set(s.id, s);
       return send(res, 200, sessionOut(u, s));
     }
-    const s = getVisible(u, seg[2]), sid = s.id, need = pm => { if (!can(u, pm)) throw httpErr(403, 'You do not have permission to do that'); };
+    const s = getVisible(u, seg[2]), sid = s.id;
     if (seg.length === 3) {
       if (m === 'GET') return send(res, 200, sessionOut(u, s));
-      if (m === 'PATCH') { need('edit'); const b = await readBody(req); return send(res, 200, sessionOut(u, await withSession(sid, x => applyMeta(x, b)))); }
+      if (m === 'PATCH') { const b = await readBody(req); return send(res, 200, sessionOut(u, await withSession(sid, x => applyMeta(x, b)))); }
       if (m === 'DELETE') {
-        need('delete');
-        await withSession(sid, () => false); sessions.delete(sid); scheduleMirror(sid);
+                await withSession(sid, () => false); sessions.delete(sid); scheduleMirror(sid);
         await fsp.rm(path.join(D.sessions, sid + '.json'), { force: true }); await fsp.rm(busDir(sid), { recursive: true, force: true });
         return send(res, 200, { ok: true });
       }
     }
-    if (seg[3] === 'upload' && m === 'PUT') { need('upload'); return handleUpload(req, res, u, s, q.get('name'), okId(q.get('replace')) ? q.get('replace') : null, q.get('date')); }
+    if (seg[3] === 'upload' && m === 'PUT') { return handleUpload(req, res, u, s, q.get('name'), okId(q.get('replace')) ? q.get('replace') : null, q.get('date')); }
     if (seg[3] === 'draft') {
-      need('upload');
-      if (seg.length === 4 && m === 'PATCH') {
+            if (seg.length === 4 && m === 'PATCH') {
         const b = await readBody(req);
         return send(res, 200, sessionOut(u, await withSession(sid, x => { const d = ensureDraft(x, u.id); if (Array.isArray(b.order)) { const pos = new Map(d.tracks.map((t, k) => { const i = b.order.indexOf(t.id); return [t.id, i < 0 ? 1e6 + k : i]; })); d.tracks.sort((a, c) => pos.get(a.id) - pos.get(c.id)); } })));
       }
@@ -923,12 +892,12 @@ async function handle(req, res) {
       }
     }
     if (seg[3] === 'versions' && seg.length === 4 && m === 'POST') {
-      need('upload'); const b = await readBody(req); let v;
+      const b = await readBody(req); let v;
       const out = await withSession(sid, x => { v = saveVersion(x, u.id, b.bump, b.message); });
       return send(res, 200, { version: v, session: sessionOut(u, out) });
     }
     if (seg[3] === 'restore' && m === 'POST') {
-      need('upload'); const b = await readBody(req);
+      const b = await readBody(req);
       return send(res, 200, sessionOut(u, await withSession(sid, x => {
         const v = x.versions.find(y => y.v === b.version); if (!v) throw httpErr(404, 'Version not found');
         if (x.draft && x.draft.tracks.some(t => t.status !== 'ready')) throw httpErr(400, 'Wait for the tracks that are converting, or discard the unsaved changes first');
@@ -942,8 +911,7 @@ async function handle(req, res) {
     }
     if (seg[3] === 'zip' && m === 'GET') {
       // several tracks in one download: ?v=<version> (default: what the session page shows), &t=<track ids>, &orig=1 for the files as uploaded
-      need('download');
-      const v = q.get('v') && q.get('v') !== 'current' ? s.versions.find(x => x.v === q.get('v')) : null;
+            const v = q.get('v') && q.get('v') !== 'current' ? s.versions.find(x => x.v === q.get('v')) : null;
       const all = v ? v.tracks : s.draft ? s.draft.tracks.filter(t => t.status === 'ready') : (latest(s) || { tracks: [] }).tracks;
       const ids = (q.get('t') || '').split(',').filter(okId), pick = ids.length ? all.filter(t => ids.includes(t.id)) : all;
       if (!pick.length) return send(res, 400, { error: 'No tracks picked' });
@@ -966,29 +934,27 @@ async function handle(req, res) {
       return;
     }
     if (seg[3] === 'files' && okHash(seg[4]) && (m === 'GET' || m === 'HEAD')) {
-      need('download');
-      const h = seg[4], all = [...s.versions.flatMap(v => v.tracks), ...(s.draft ? s.draft.tracks : [])];
+            const h = seg[4], all = [...s.versions.flatMap(v => v.tracks), ...(s.draft ? s.draft.tracks : [])];
       if (q.get('orig') === '1') { const t = all.find(t => t.origHash === h); if (!t) return send(res, 404, 'Not found'); return serveFile(req, res, origPath(h, t.origExt), 'application/octet-stream', { 'Content-Disposition': dispo(t.srcName || (t.name + t.origExt)) }); }
       const t = all.find(t => t.hash === h); if (!t) return send(res, 404, 'Not found');
       return serveFile(req, res, blobPath(h), 'audio/wav', { 'Content-Disposition': dispo(`${s.name} - ${t.name}.wav`) });
     }
     if (seg[3] === 'busmixes') {
-      if (seg.length === 4 && m === 'GET') return send(res, 200, { busmixes: (await listBus(sid)).filter(x => busVisible(u, x)) });
-      if (seg.length === 4 && m === 'PUT') { need('mix'); return send(res, 200, await addBus(req, s, u, q)); }
+      if (seg.length === 4 && m === 'GET') return send(res, 200, { busmixes: await listBus(sid) });
+      if (seg.length === 4 && m === 'PUT') { return send(res, 200, await addBus(req, s, u, q)); }
       if (!okId(seg[4])) return send(res, 404, { error: 'Bus mix not found' });
       const f = path.join(busDir(sid), seg[4] + '.json'), r = await readJson(f, null);
-      if (!r || !busVisible(u, r)) return send(res, 404, { error: 'Bus mix not found' });
-      if (seg[5] === 'download' && (m === 'GET' || m === 'HEAD')) { if (r.by !== u.id) need('download'); return serveFile(req, res, path.join(busDir(sid), r.id + r.ext), 'application/octet-stream', { 'Content-Disposition': dispo(`${s.name} - ${r.name}${r.ext}`) }); }
+      if (!r) return send(res, 404, { error: 'Bus mix not found' });
+      if (seg[5] === 'download' && (m === 'GET' || m === 'HEAD')) { return serveFile(req, res, path.join(busDir(sid), r.id + r.ext), 'application/octet-stream', { 'Content-Disposition': dispo(`${s.name} - ${r.name}${r.ext}`) }); }
       if (m === 'PATCH') {
-        const b = await readBody(req), mine = r.by === u.id || u.admin;
-        if (typeof b.name === 'string' && b.name.trim()) { if (!mine) return send(res, 403, { error: 'Only the person who logged it can rename it' }); r.name = str(b.name, 80); }
-        if (typeof b.description === 'string') { if (!mine) return send(res, 403, { error: 'Only the person who logged it can change its note' }); r.description = b.description.slice(0, 2000); }
-        if (typeof b.version === 'string' && s.versions.some(v => v.v === b.version)) { if (!mine) return send(res, 403, { error: 'Only the person who logged it can change that' }); r.version = b.version; }
-        if (typeof b.notes === 'string') { need('edit'); r.notes = b.notes.slice(0, 20000); r.notesBy = u.id; r.notesByName = u.display; r.notesAt = now(); }
+        const b = await readBody(req);
+        if (typeof b.name === 'string' && b.name.trim()) r.name = str(b.name, 80);
+        if (typeof b.description === 'string') r.description = b.description.slice(0, 2000);
+        if (typeof b.version === 'string' && s.versions.some(v => v.v === b.version)) r.version = b.version;
+        if (typeof b.notes === 'string') { r.notes = b.notes.slice(0, 20000); r.notesBy = u.id; r.notesByName = u.display; r.notesAt = now(); }
         await writeJson(f, r); scheduleMirror(sid); return send(res, 200, r);
       }
       if (m === 'DELETE') {
-        if (r.by !== u.id && !can(u, 'delete')) return send(res, 403, { error: 'You can only delete bus mixes you logged' });
         for (const x of ['.json', r.ext, '.opus', '.peaks.json']) await fsp.rm(path.join(busDir(sid), r.id + x), { force: true });
         scheduleMirror(sid);
         return send(res, 200, { ok: true });
